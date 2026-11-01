@@ -1,1347 +1,1160 @@
-import time
-import json
-import re
-import os
-import sys
-import asyncio
-import requests
-import logging
-import threading
-from logging.handlers import RotatingFileHandler
-from dotenv import load_dotenv
-from playwright.async_api import async_playwright
-from rapidfuzz import fuzz
-
-# ==========================================
-# 1. ЗАГРУЗКА НАСТРОЕК И ЛОГИРОВАНИЕ
-# ==========================================
-load_dotenv()
-
-
-def setup_logging():
-    fmt = logging.Formatter('%(asctime)s %(levelname)-7s %(message)s', '%H:%M:%S')
-
-    console = logging.StreamHandler(sys.stdout)
-    console.setLevel(logging.INFO)
-    console.setFormatter(fmt)
-
-    file = RotatingFileHandler('scanner.log', maxBytes=5_000_000, backupCount=3, encoding='utf-8')
-    file.setLevel(logging.DEBUG)
-    file.setFormatter(fmt)
-
-    root = logging.getLogger()
-    root.setLevel(logging.DEBUG)
-    root.handlers = [console, file]
-
-    for noisy in ("urllib3", "asyncio", "charset_normalizer", "playwright"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-
-
-setup_logging()
-
-CONFIG = {
-    "bankroll": float(os.getenv("BANKROLL", 100.0)),
-    "min_roi": float(os.getenv("MIN_ROI", 1.0)),
-    "cooldown": int(os.getenv("COOLDOWN", 300)),
-    "match_threshold": int(os.getenv("MATCH_THRESHOLD", 82)),
-    "poly_fee_rate": float(os.getenv("POLY_FEE_RATE", 0.05)),
-    "miniapp_url": os.getenv("MINIAPP_URL", ""),
-    "tg_token": os.getenv("TG_TOKEN"),
-    "tg_chat_id": os.getenv("TG_CHAT_ID"),
-    "headless": False,
-    "pw_proxy": {
-        "server": os.getenv("PW_PROXY_SERVER"),
-        "username": os.getenv("PW_PROXY_USER"),
-        "password": os.getenv("PW_PROXY_PASS")
-    } if os.getenv("PW_PROXY_SERVER") else None
-}
-
-PROXY_URL = os.getenv("PROXY_URL")
-PROXY_REQUESTS = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else {}
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-}
-
-session = requests.Session()
-session.headers.update(HEADERS)
-if PROXY_REQUESTS:
-    session.proxies.update(PROXY_REQUESTS)
-
-BOT_STATE = {"paused": False, "last_update_id": 0, "start_time": time.time()}
-ACTIVE_ARBS = {}
-MARKERS = {"academy", "youth", "junior", "female", "women", "fe", "ii", "2", "gc"}
-POLY_CACHE = {"events": [], "last_update": 0, "last_fail": 0}
-
-# === WINLINE URLS ===
-WINLINE_URLS = {
-    "wl_dota2": "https://winline.ru/stavki/sport/kibersport/dota_2",
-    "wl_cs": "https://winline.ru/stavki/sport/kibersport/counter-strike",
-    "wl_lol": "https://winline.ru/stavki/sport/kibersport/league_of_legends",
-    "wl_live": "https://winline.ru/stavki/sport/kibersport/live"
-}
-
-# === 1WIN URLS ===
-ONEWIN_BASE = os.getenv("ONEWIN_DOMAIN", "https://1win.run").rstrip("/")
-ONEWIN_URLS = {
-    "1w_cs": f"{ONEWIN_BASE}/betting/esport/cs2-142?sub1=18eruc1.5.gpoji2&sub3=id1014",
-    "1w_dota2": f"{ONEWIN_BASE}/betting/esport/dota-2-47?sub1=18eruc1.5.gpoji2&sub3=id1014",
-    "1w_lol": f"{ONEWIN_BASE}/betting/esport/lol-37?sub1=18eruc1.5.gpoji2&sub3=id1014",
-    "1w_live": f"{ONEWIN_BASE}/betting/esport?sub1=18eruc1.5.gpoji2&sub3=id1014"
-}
-
-# === CSGOPOSITIVE URLS ===
-POSITIVE_URLS = {
-    "pos_all": os.getenv("POSITIVE_URL", "https://csgopositive.com/en/")
-}
-
-
-# ==========================================
-# 2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ ТЕКСТА
-# ==========================================
-def norm(name):
-    return re.sub(r'\s+', ' ', re.sub(r'\b(team|esports|gaming|club)\b', '', name.lower())).strip()
-
-
-def get_markers(name):
-    return {t for t in re.findall(r'\w+', name.lower()) if t in MARKERS}
-
-
-def split_title(title):
-    clean = re.sub(r'^[^:]+:\s*', '', title)
-    parts = re.split(r'\s+vs\.?\s+', clean, maxsplit=1, flags=re.I)
-    if len(parts) != 2:
-        return None
-    return parts[0].strip(), parts[1].split(" (")[0].split(" -")[0].strip()
-
-
-def short_forms(name):
-    letters = re.sub(r'[^A-Za-z0-9 ]', '', name)
-    forms = {
-        "".join(c for c in letters if c.isupper() or c.isdigit()).lower(),
-        "".join(w[0] for w in letters.split()).lower()
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Калькулятор вилок</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --fb-bg: #ffffff; --fb-card: #f1f2f4; --fb-text: #111418; --fb-hint: #7d838c;
+    --fb-accent: #2f80ed; --fb-accent-text: #ffffff; --fb-line: rgba(0,0,0,.08);
+    --good: #1fa65a; --bad: #d9534f; --warn: #e0a100;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fb-bg: #17212b; --fb-card: #202c38; --fb-text: #f2f4f6; --fb-hint: #8b98a5;
+      --fb-accent: #3d8fe8; --fb-line: rgba(255,255,255,.08);
+      --good: #3ccf7a; --bad: #ef6b66; --warn: #f0b429;
     }
-    return {f for f in forms if len(f) >= 2}
+  }
+  :root {
+    --bg: var(--tg-theme-bg-color, var(--fb-bg));
+    --card: var(--tg-theme-secondary-bg-color, var(--fb-card));
+    --text: var(--tg-theme-text-color, var(--fb-text));
+    --hint: var(--tg-theme-hint-color, var(--fb-hint));
+    --accent: var(--tg-theme-button-color, var(--fb-accent));
+    --accent-text: var(--tg-theme-button-text-color, var(--fb-accent-text));
+    --line: var(--fb-line);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  body { padding: 14px 14px calc(24px + env(safe-area-inset-bottom)); }
+  .wrap { max-width: 480px; margin: 0 auto; }
+  [hidden] { display: none !important; }
+  h1 { font-size: 20px; margin: 4px 2px 2px; }
+  .sub { color: var(--hint); font-size: 13px; margin: 0 2px 14px; }
 
+  .card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  .card h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--hint); margin: 0 0 10px; }
 
-def outcome_score(outcome, team):
-    o, t = norm(outcome), norm(team)
-    if not o or not t:
-        return 0
-    s = fuzz.token_set_ratio(o, t)
-    if o.replace(" ", "") in short_forms(team):
-        s = max(s, 95)
-    return s
+  .seg { display: flex; background: var(--bg); border-radius: 10px; padding: 3px; gap: 3px; margin-bottom: 10px; }
+  .seg button { flex: 1; border: 0; background: transparent; color: var(--hint); padding: 8px 4px;
+    border-radius: 8px; font: inherit; font-size: 14px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+  #segView { margin-bottom: 12px; }
+  #segView button { font-size: 13px; padding: 9px 2px; }
 
+  label.field { display: block; }
+  .lbl { display: block; font-size: 13px; color: var(--hint); margin-bottom: 4px; }
+  .inp { display: flex; align-items: center; background: var(--bg); border-radius: 10px;
+    border: 1px solid transparent; padding: 0 12px; }
+  .inp:focus-within { border-color: var(--accent); }
+  .inp input { flex: 1; min-width: 0; width: 100%; border: 0; outline: 0; background: transparent;
+    color: var(--text); font: inherit; font-size: 18px; font-weight: 600; padding: 11px 0; }
+  .inp input.txt { font-size: 16px; font-weight: 500; }
+  .inp .unit { color: var(--hint); font-size: 15px; margin-left: 8px; }
 
-def resolve_outcomes(outcomes, tokens, t1, t2):
-    direct = min(outcome_score(outcomes[0], t1), outcome_score(outcomes[1], t2))
-    swapped = min(outcome_score(outcomes[0], t2), outcome_score(outcomes[1], t1))
-    if max(direct, swapped) < 70:
-        return None
-    return tokens if direct >= swapped else [tokens[1], tokens[0]]
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; min-width: 0; }
+  .gap { margin-top: 10px; }
+  .hintline { font-size: 13px; color: var(--hint); margin-top: 8px; }
+  .hintline b { color: var(--text); }
+  .warnline { font-size: 13px; color: var(--warn); margin: 0 0 10px; }
 
+  .check { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; font-size: 15px; cursor: pointer; }
+  .check input { width: 20px; height: 20px; accent-color: var(--accent); }
+  .feebox { margin-top: 10px; }
 
-# ==========================================
-# 3. TELEGRAM (КАЛЬКУЛЯТОР И УВЕДОМЛЕНИЯ)
-# ==========================================
-def send_tg_alert(text, calc_params=None):
-    if not CONFIG["tg_token"] or CONFIG["tg_token"] == "ВАШ_НОВЫЙ_ТОКЕН_БОТА":
-        return
-    url = f"https://api.telegram.org/bot{CONFIG['tg_token']}/sendMessage"
-    payload = {
-        "chat_id": CONFIG["tg_chat_id"],
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 700; }
+  .badge.good { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
+  .badge.bad  { background: color-mix(in srgb, var(--bad) 18%, transparent);  color: var(--bad); }
+  .badge.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+
+  .big { font-size: 34px; font-weight: 800; margin: 8px 0 2px; letter-spacing: -.02em; }
+  .big.good { color: var(--good); } .big.bad { color: var(--bad); } .big.warn { color: var(--warn); }
+  .profit { color: var(--hint); font-size: 15px; margin-bottom: 12px; }
+  .profit b { color: var(--text); }
+  .pos { color: var(--good); } .neg { color: var(--bad); }
+
+  .legs { display: grid; gap: 8px; }
+  .leg { background: var(--bg); border-radius: 12px; padding: 12px; }
+  .leg .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .leg .name { font-weight: 600; overflow-wrap: anywhere; }
+  .leg .odd { color: var(--hint); font-size: 14px; }
+  .leg .stake { font-size: 24px; font-weight: 800; margin-top: 2px; }
+  .leg .meta { color: var(--hint); font-size: 13px; margin-top: 2px; }
+
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .stat { background: var(--bg); border-radius: 12px; padding: 10px 12px; }
+  .stat .k { color: var(--hint); font-size: 12px; }
+  .stat .v { font-weight: 700; font-size: 16px; margin-top: 2px; }
+  .eq { background: var(--bg); border-radius: 12px; padding: 12px; margin-top: 10px; font-size: 14px; line-height: 1.45; }
+
+  .btn { width: 100%; border: 0; border-radius: 12px; padding: 14px; font: inherit; font-size: 16px; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer; margin-top: 4px; }
+  .btn:disabled { opacity: .45; }
+  .btn.secondary { background: var(--card); color: var(--text); }
+  .card .btn.secondary { background: var(--bg); }
+  .btnrow { display: flex; gap: 8px; }
+  .btnrow .btn { flex: 1; margin-top: 0; }
+  .note { color: var(--hint); font-size: 12px; margin: 12px 4px 0; }
+  .empty { color: var(--hint); font-size: 14px; padding: 6px 0 2px; }
+
+  /* список ставок */
+  .bgrid { display: grid; grid-template-columns: minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.15fr) minmax(0,.8fr) 36px;
+    gap: 6px; align-items: center; }
+  .bgrid.cols { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--hint); margin: 0 0 4px; padding-left: 2px; }
+  .bgrid .inp { padding: 0 8px; }
+  .bgrid .inp input { font-size: 16px; padding: 10px 0; }
+  .sel { position: relative; }
+  .sel select { width: 100%; height: 42px; -webkit-appearance: none; appearance: none; border: 1px solid transparent;
+    border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px; font-weight: 600;
+    padding: 0 20px 0 8px; outline: 0; text-overflow: ellipsis; }
+  .sel select:focus { border-color: var(--accent); }
+  .sel::after { content: '▾'; position: absolute; right: 7px; top: 50%; transform: translateY(-50%);
+    color: var(--hint); pointer-events: none; font-size: 12px; }
+  .xbtn { height: 42px; border: 0; border-radius: 10px; font-size: 20px; line-height: 1; cursor: pointer;
+    background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
+  .bet { margin-bottom: 2px; }
+  .rowmeta { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--hint); margin: 5px 2px 10px; }
+  .polychk { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .polychk input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+  #bGo { margin-top: 8px; }
+
+  /* история */
+  .hitem { background: var(--card); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; }
+  .htop { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .htitle { font-weight: 700; overflow-wrap: anywhere; }
+  .hdate { color: var(--hint); font-size: 12px; white-space: nowrap; }
+  .hmeta { color: var(--hint); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; }
+  .hres { margin-top: 8px; font-size: 14px; overflow-wrap: anywhere; }
+  .hres b { font-weight: 700; }
+  .hbtns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .mini { border: 0; border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px;
+    background: var(--bg); color: var(--text); cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
+  .mini[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+  .mini.danger { color: var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Калькулятор вилок</h1>
+  <p class="sub">Polymarket + букмекер · расчёт ставок с комиссией</p>
+
+  <div class="seg" id="segView">
+    <button type="button" data-val="calc" aria-pressed="true">Расчёт вилки</button>
+    <button type="button" data-val="bets" aria-pressed="false">Мои ставки</button>
+    <button type="button" data-val="hist" aria-pressed="false" id="tabHist">История</button>
+  </div>
+
+  <!-- ===================== РАСЧЁТ ВИЛКИ ===================== -->
+  <div id="viewCalc">
+    <section class="card">
+      <h2>Polymarket (нога A)</h2>
+      <div class="seg" id="segPType">
+        <button type="button" data-val="cents" aria-pressed="true">Цена, ¢</button>
+        <button type="button" data-val="odds" aria-pressed="false">Коэффициент</button>
+      </div>
+      <label class="field">
+        <span class="lbl" id="pLabel">Цена акции</span>
+        <div class="inp"><input id="pIn" type="text" inputmode="decimal" autocomplete="off" placeholder="54"><span class="unit" id="pUnit">¢</span></div>
+      </label>
+      <label class="check"><input type="checkbox" id="feeOn" checked> Учитывать комиссию тейкера</label>
+      <div class="feebox" id="feeBox">
+        <label class="field">
+          <span class="lbl">Ставка комиссии (спорт/киберспорт ~5%)</span>
+          <div class="inp"><input id="fee" type="text" inputmode="decimal" autocomplete="off" value="5"><span class="unit">%</span></div>
+        </label>
+      </div>
+      <div class="hintline" id="pHint"></div>
+    </section>
+
+    <section class="card">
+      <h2>Букмекер (нога B)</h2>
+      <span class="lbl">Валюта букмекера</span>
+      <div class="seg" id="segBCur">
+        <button type="button" data-val="rub" aria-pressed="true">₽ Рубли</button>
+        <button type="button" data-val="usd" aria-pressed="false">$ Доллары</button>
+      </div>
+      <label class="field">
+        <span class="lbl">Коэффициент на противоположный исход</span>
+        <div class="inp"><input id="wIn" type="text" inputmode="decimal" autocomplete="off" placeholder="2.27"><span class="unit">×</span></div>
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>Сумма</h2>
+      <div class="seg" id="segMode">
+        <button type="button" data-val="bank" aria-pressed="true">Общий банк</button>
+        <button type="button" data-val="a" aria-pressed="false">Ставка A</button>
+        <button type="button" data-val="b" aria-pressed="false">Ставка B</button>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span class="lbl" id="amtLabel">Банк</span>
+          <div class="inp"><input id="amt" type="text" inputmode="decimal" autocomplete="off" value="100"><span class="unit" id="amtUnit">$</span></div>
+        </label>
+        <label class="field">
+          <span class="lbl" id="rateLbl">Курс (необяз.)</span>
+          <div class="inp"><input id="rate" type="text" inputmode="decimal" autocomplete="off" placeholder="95"><span class="unit">₽/$</span></div>
+        </label>
+      </div>
+      <div class="hintline" id="amtHint">Банк и ставка на Poly считаются в долларах.</div>
+    </section>
+
+    <section class="card" id="result">
+      <h2>Результат</h2>
+      <div id="resEmpty" class="empty">Введи цену на Polymarket и коэффициент букмекера.</div>
+      <div id="resBody" hidden>
+        <span class="badge" id="badge"></span>
+        <div class="big" id="roi"></div>
+        <div class="profit" id="profit"></div>
+
+        <div class="legs">
+          <div class="leg">
+            <div class="top"><span class="name">Polymarket</span><span class="odd" id="aOdd"></span></div>
+            <div class="stake" id="aStake"></div>
+            <div class="meta" id="aMeta"></div>
+          </div>
+          <div class="leg">
+            <div class="top"><span class="name">Букмекер</span><span class="odd" id="bOdd"></span></div>
+            <div class="stake" id="bStake"></div>
+            <div class="meta" id="bMeta"></div>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat"><div class="k">Всего вложить</div><div class="v" id="sTotal"></div></div>
+          <div class="stat"><div class="k">Вернётся</div><div class="v" id="sReturn"></div></div>
+          <div class="stat"><div class="k">Маржа (1/A + 1/B)</div><div class="v" id="sMargin"></div></div>
+          <div class="stat"><div class="k">Комиссия Poly</div><div class="v" id="sFee"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <button class="btn" id="copy" disabled>Скопировать расчёт</button>
+    <p class="note">Комиссия Polymarket берётся с тейкера и добавляется СВЕРХУ к сумме ордера: комиссия = акции × ставка × p × (1 − p), поэтому в поле ордера вводи крупную цифру «Ставка Poly», а итог спишется с учётом комиссии. Эффективный коэффициент = 1 / (p × (1 + ставка × (1 − p))). Мейкер-ордера (лимитные) комиссию не платят. Проверяй ставку на реальном рынке перед сделкой.</p>
+  </div>
+
+  <!-- ===================== МОИ СТАВКИ ===================== -->
+  <div id="viewBets" hidden>
+    <section class="card">
+      <h2>Курс, комиссия, команды</h2>
+      <div class="row">
+        <label class="field">
+          <span class="lbl">Курс USD/RUB</span>
+          <div class="inp"><input id="b_rate" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="95"><span class="unit">₽/$</span></div>
+        </label>
+        <label class="field">
+          <span class="lbl">Комиссия Poly</span>
+          <div class="inp"><input id="b_fee" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" value="5"><span class="unit">%</span></div>
+        </label>
+      </div>
+      <div class="row gap">
+        <label class="field">
+          <span class="lbl">Команда А (необяз.)</span>
+          <div class="inp"><input id="b_nameA" class="txt" type="text" autocomplete="off" enterkeyhint="done" maxlength="40" placeholder="Команда А"></div>
+        </label>
+        <label class="field">
+          <span class="lbl">Команда Б (необяз.)</span>
+          <div class="inp"><input id="b_nameB" class="txt" type="text" autocomplete="off" enterkeyhint="done" maxlength="40" placeholder="Команда Б"></div>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Ваши ставки</h2>
+      <div class="bgrid cols"><span>Команда</span><span>Кэф</span><span>Сумма</span><span>Вал.</span><span></span></div>
+      <div id="betsList"></div>
+      <button class="btn secondary" id="bAdd" type="button">+ Добавить ставку</button>
+      <button class="btn" id="bGo" type="button">Посчитать профит</button>
+      <div class="hintline">Кэф на Polymarket = 1 / цена акции (цена 54¢ → 1.852). Для ставки на Poly вводи сумму ордера («Стоимость») и отметь «Poly»: комиссия добавится сверху к затратам, выплата = сумма × кэф.</div>
+    </section>
+
+    <section class="card" id="bResCard">
+      <h2>Профит по ставкам</h2>
+      <div id="bEmpty" class="empty">Добавь ставки: кэф больше 1 и сумма.</div>
+      <div id="bBody" hidden>
+        <span class="badge" id="bBadge"></span>
+        <div class="big" id="bBig"></div>
+        <div class="profit" id="bSub"></div>
+        <div class="warnline" id="bWarn" hidden></div>
+
+        <div class="legs">
+          <div class="leg">
+            <div class="top"><span class="name" id="bO1n"></span></div>
+            <div class="stake" id="bO1"></div>
+            <div class="meta" id="bO1r"></div>
+          </div>
+          <div class="leg">
+            <div class="top"><span class="name" id="bO2n"></span></div>
+            <div class="stake" id="bO2"></div>
+            <div class="meta" id="bO2r"></div>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat"><div class="k">Вложено всего</div><div class="v" id="bTotal"></div></div>
+          <div class="stat"><div class="k">Лучший исход</div><div class="v" id="bBest"></div></div>
+        </div>
+        <div class="eq" id="bEq"></div>
+
+        <div class="row gap">
+          <label class="field">
+            <span class="lbl" id="bEqLA">Кэф докупки</span>
+            <div class="inp"><input id="b_eqA" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="средний"><span class="unit">×</span></div>
+          </label>
+          <label class="field">
+            <span class="lbl" id="bEqLB">Кэф докупки</span>
+            <div class="inp"><input id="b_eqB" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="средний"><span class="unit">×</span></div>
+          </label>
+        </div>
+        <div class="hintline">Кэф докупки указывай с учётом комиссии. Если пусто, берётся средний по уже сделанным ставкам на эту команду.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Запись в историю</h2>
+      <div class="btnrow">
+        <button class="btn" id="bSave" disabled>Сохранить в историю</button>
+        <button class="btn secondary" id="bReset">Очистить</button>
+      </div>
+    </section>
+    <p class="note">Профит считается от суммы всех ставок: если выиграла команда А, платят ставки на неё, а остальные сгорают, и наоборот. Рубли пересчитываются в доллары по курсу.</p>
+  </div>
+
+  <!-- ===================== ИСТОРИЯ ===================== -->
+  <div id="viewHist" hidden>
+    <section class="card">
+      <h2>Итоги</h2>
+      <div id="hEmpty" class="empty">Пока пусто. Во вкладке «Мои ставки» нажми «Сохранить в историю».</div>
+      <div id="hSum" class="stats" style="margin-top:0" hidden>
+        <div class="stat"><div class="k">Реализовано</div><div class="v" id="hReal"></div></div>
+        <div class="stat"><div class="k">Закрыто ставок</div><div class="v" id="hClosed"></div></div>
+        <div class="stat"><div class="k">Ждут, минимум</div><div class="v" id="hPendMin"></div></div>
+        <div class="stat"><div class="k">Ждут, максимум</div><div class="v" id="hPendMax"></div></div>
+      </div>
+    </section>
+    <div id="histList"></div>
+    <div class="btnrow" id="hBtns" hidden>
+      <button class="btn secondary" id="hCopy">Копировать список</button>
+      <button class="btn secondary" id="hClear">Очистить историю</button>
+    </div>
+    <p class="note">История хранится на этом устройстве, внутри Telegram. Отметь, кто выиграл, чтобы увидеть реализованный профит.</p>
+  </div>
+</div>
+
+<script>
+(function () {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+
+  var $ = function (id) { return document.getElementById(id); };
+  var el = {
+    pIn: $('pIn'), fee: $('fee'), feeOn: $('feeOn'), feeBox: $('feeBox'), wIn: $('wIn'),
+    amt: $('amt'), rate: $('rate'), pLabel: $('pLabel'), pUnit: $('pUnit'), pHint: $('pHint'),
+    amtLabel: $('amtLabel'), amtUnit: $('amtUnit'), amtHint: $('amtHint'), rateLbl: $('rateLbl'), copy: $('copy')
+  };
+  var state = { pType: 'cents', mode: 'bank', bCur: 'rub' };
+  var view = 'calc';
+  var lastText = '';
+
+  /* ---------- утилиты ---------- */
+  function num(s) {
+    if (s === null || s === undefined) return NaN;
+    var v = parseFloat(String(s).replace(',', '.').replace(/\s/g, ''));
+    return isNaN(v) ? NaN : v;
+  }
+  function fmt(v, d) { return v.toLocaleString('ru-RU', { minimumFractionDigits: d, maximumFractionDigits: d }); }
+  function usd(v) { return '$' + fmt(v, 2); }
+  function rub(v) { return fmt(v, 0) + ' ₽'; }
+  function sgn(v) { return (v >= 0 ? '+' : '−') + usd(Math.abs(v)); }
+  function sgnRub(v) { return (v >= 0 ? '+' : '−') + fmt(Math.abs(v), 0) + ' ₽'; }
+  function cls(v) { return v >= 0 ? 'pos' : 'neg'; }
+  function toFrac(p) { return p > 1 ? p / 100 : p; }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function haptic(kind) {
+    try { if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred(kind); } catch (e) {}
+  }
+  function curSym() { return state.bCur === 'rub' ? '₽' : '$'; }
+
+  /* ---------- сегменты ---------- */
+  function setSeg(id, val) {
+    var btns = $(id).querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].setAttribute('aria-pressed', btns[i].getAttribute('data-val') === val ? 'true' : 'false');
+    }
+  }
+  function bindSeg(id, onPick) {
+    $(id).addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) return;
+      onPick(b.getAttribute('data-val'));
+    });
+  }
+
+  /* ---------- сохранение настроек ---------- */
+  var KEY = 'arbcalc_v1';
+  function save() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify({
+        pType: state.pType, mode: state.mode, bCur: state.bCur, feeOn: el.feeOn.checked,
+        fee: el.fee.value, amt: el.amt.value, rate: el.rate.value
+      }));
+    } catch (e) {}
+  }
+  function load() {
+    try {
+      var s = JSON.parse(localStorage.getItem(KEY) || 'null');
+      if (!s) return;
+      if (s.pType) state.pType = s.pType;
+      if (s.mode) state.mode = s.mode;
+      if (s.bCur === 'rub' || s.bCur === 'usd') state.bCur = s.bCur;
+      if (typeof s.feeOn === 'boolean') el.feeOn.checked = s.feeOn;
+      if (s.fee) el.fee.value = s.fee;
+      if (s.amt) el.amt.value = s.amt;
+      if (s.rate) el.rate.value = s.rate;
+    } catch (e) {}
+  }
+
+  /* ---------- применение состояния к интерфейсу ---------- */
+  function applyPType() {
+    setSeg('segPType', state.pType);
+    if (state.pType === 'cents') {
+      el.pLabel.textContent = 'Цена акции'; el.pUnit.textContent = '¢'; el.pIn.placeholder = '54';
+    } else {
+      el.pLabel.textContent = 'Коэффициент (брутто, 1/цена)'; el.pUnit.textContent = '×'; el.pIn.placeholder = '1.85';
+    }
+  }
+  function applyMode() {
+    setSeg('segMode', state.mode);
+    el.amtLabel.textContent = state.mode === 'bank' ? 'Банк (на обе ноги)'
+      : state.mode === 'a' ? 'Сумма ордера на Polymarket' : 'Ставка на букмекере';
+    el.amtUnit.textContent = state.mode === 'b' ? curSym() : '$';
+    el.amtHint.textContent = state.mode === 'b'
+      ? 'Ставка на букмекере вводится в ' + (state.bCur === 'rub' ? 'рублях, нужен курс.' : 'долларах.')
+      : 'Банк и ставка на Poly считаются в долларах.';
+  }
+  function applyBCur() {
+    setSeg('segBCur', state.bCur);
+    el.rateLbl.textContent = state.bCur === 'rub' ? 'Курс ₽/$ (для рублей)' : 'Курс (необяз.)';
+    applyMode();
+  }
+
+  /* ---------- расчёт вилки ---------- */
+  function calc() {
+    var pv = num(el.pIn.value), price, gross;
+    if (state.pType === 'cents') {
+      if (!(pv > 0 && pv < 100)) return null;
+      price = pv / 100; gross = 1 / price;
+    } else {
+      if (!(pv > 1)) return null;
+      gross = pv; price = 1 / pv;
+    }
+    var feeRate = 0;
+    if (el.feeOn.checked) {
+      var f = num(el.fee.value);
+      feeRate = (f >= 0 && f < 50) ? f / 100 : 0;
+    }
+    var oA = gross / (1 + feeRate * (1 - price));   // 1 акция стоит p·(1+ставка·(1−p)), выплата $1
+    var oB = num(el.wIn.value);
+    if (!(oB > 1) || !(oA > 1)) return { partial: true, price: price, gross: gross, oA: oA, feeRate: feeRate };
+
+    var margin = 1 / oA + 1 / oB;
+    var rate = num(el.rate.value);
+    var out = { price: price, gross: gross, oA: oA, oB: oB, feeRate: feeRate, margin: margin,
+                roi: (1 / margin - 1) * 100, rate: rate };
+    var amt = num(el.amt.value);
+    if (!(amt > 0)) return out;
+
+    var amtUsd = amt;
+    if (state.mode === 'b' && state.bCur === 'rub') {
+      if (!(rate > 0)) { out.needRate = true; return out; }
+      amtUsd = amt / rate;
     }
 
-    if calc_params and CONFIG["miniapp_url"]:
-        payload["reply_markup"] = {
-            "inline_keyboard": [[{
-                "text": "🧮 Открыть в калькуляторе",
-                "web_app": {"url": f"{CONFIG['miniapp_url']}?{calc_params}"}
-            }]]
-        }
-
-    try:
-        with requests.Session() as s:
-            s.headers.update(HEADERS)
-            if PROXY_REQUESTS:
-                s.proxies.update(PROXY_REQUESTS)
-            s.post(url, json=payload, timeout=10)
-    except Exception as e:
-        logging.warning(f"Ошибка TG: {e}")
-
-
-def handle_calc_command(text):
-    parts = text.split()
-    try:
-        if len(parts) == 3:
-            bank = CONFIG["bankroll"]
-            odd1 = float(parts[1].replace(',', '.'))
-            odd2 = float(parts[2].replace(',', '.'))
-        elif len(parts) == 4:
-            bank = float(parts[1].replace(',', '.'))
-            odd1 = float(parts[2].replace(',', '.'))
-            odd2 = float(parts[3].replace(',', '.'))
-        else:
-            send_tg_alert(
-                "❌ <b>Ошибка формата</b>\nИспользуйте:\n/calc <кэф1> <кэф2>\nили\n/calc <сумма> <кэф1> <кэф2>")
-            return
-    except ValueError:
-        send_tg_alert("❌ Ошибка: кэфы и сумма должны быть числами.")
-        return
-
-    if odd1 <= 1.0 or odd2 <= 1.0:
-        send_tg_alert("❌ Ошибка: коэффициенты должны быть больше 1.0")
-        return
-
-    margin = (1.0 / odd1) + (1.0 / odd2)
-    if margin >= 1.0:
-        roi = ((1.0 / margin) - 1.0) * 100
-        send_tg_alert(f"⚠️ <b>Это не вилка</b>\nКэфы: {odd1} и {odd2}\nМаржа: {margin:.4f}\nROI: {roi:.2f}% (убыток)")
-        return
-
-    stake1 = bank / (odd1 * margin)
-    stake2 = bank / (odd2 * margin)
-    profit = (stake1 * odd1) - bank
-    roi = ((1.0 / margin) - 1.0) * 100
-
-    res_text = (f"✅ <b>Расчет вилки</b>\nБанк: <b>{bank:.2f}$</b>\nКэф 1: {odd1} | Кэф 2: {odd2}\n"
-                f"Маржа: {margin:.4f} | ROI: <b>+{roi:.2f}%</b>\n"
-                f"👉 <b>Ставка 1:</b> {stake1:.2f}$ (выплата {stake1 * odd1:.2f}$)\n"
-                f"👉 <b>Ставка 2:</b> {stake2:.2f}$ (выплата {stake2 * odd2:.2f}$)\n"
-                f"💰 <b>Чистый профит: +{profit:.2f}$</b>")
-    send_tg_alert(res_text)
-
-
-def tg_bot_thread():
-    if not CONFIG["tg_token"] or CONFIG["tg_token"] == "ВАШ_НОВЫЙ_ТОКЕН_БОТА":
-        return
-
-    logging.info("🤖 Поток Telegram-бота запущен.")
-    tg_session = requests.Session()
-    tg_session.headers.update(HEADERS)
-    if PROXY_REQUESTS:
-        tg_session.proxies.update(PROXY_REQUESTS)
-
-    while True:
-        try:
-            res = tg_session.get(
-                f"https://api.telegram.org/bot{CONFIG['tg_token']}/getUpdates",
-                params={"offset": BOT_STATE["last_update_id"] + 1, "timeout": 10},
-                timeout=15
-            ).json()
-            if res.get("ok"):
-                for up in res["result"]:
-                    BOT_STATE["last_update_id"] = up["update_id"]
-                    msg = up.get("message", {})
-                    text = msg.get("text", "").strip()
-                    chat_id = str(msg.get("chat", {}).get("id", ""))
-                    if chat_id != str(CONFIG["tg_chat_id"]):
-                        continue
-
-                    if text == "/pause":
-                        BOT_STATE["paused"] = True
-                        send_tg_alert("⏸ <b>Мониторинг приостановлен.</b>")
-                    elif text == "/resume":
-                        BOT_STATE["paused"] = False
-                        send_tg_alert("▶️ <b>Мониторинг возобновлен.</b>")
-                    elif text == "/status":
-                        uptime = int(time.time() - BOT_STATE["start_time"])
-                        st = "⏸ На паузе" if BOT_STATE["paused"] else "▶️ Работает"
-                        send_tg_alert(
-                            f"📊 <b>Статус:</b> {st}\n⏱ Аптайм: {uptime} сек.\n🔥 Мин ROI: {CONFIG['min_roi']}%\n📈 Активных вилок: {len(ACTIVE_ARBS)}")
-                    elif text.startswith("/minroi "):
-                        try:
-                            val = float(text.split(" ")[1])
-                            CONFIG["min_roi"] = val
-                            send_tg_alert(f"✅ <b>Минимальный ROI изменен на {val}%</b>")
-                        except Exception:
-                            send_tg_alert("❌ Ошибка. Формат: /minroi 2.5")
-                    elif text.startswith("/calc"):
-                        handle_calc_command(text)
-        except Exception as e:
-            logging.debug(f"TG poll: {e}")
-        time.sleep(2)
-
-
-# ==========================================
-# 4. API POLYMARKET
-# ==========================================
-def is_moneyline(m):
-    mt = (m.get("sportsMarketType") or "").lower()
-    if mt:
-        return mt == "moneyline"
-    q = m.get("question", "").lower()
-    bad = ("game ", "map ", "spread", "handicap", "o/u", "total", "over", "under")
-    return not any(w in q for w in bad)
-
-
-def get_all_poly_events():
-    global POLY_CACHE
-    age = time.time() - POLY_CACHE["last_update"]
-
-    if time.time() - POLY_CACHE["last_fail"] < 30:
-        logging.warning(f"[Poly] недавняя ошибка API, беру кэш ({len(POLY_CACHE['events'])} матчей)")
-        return POLY_CACHE["events"]
-
-    if age < 60 and POLY_CACHE["events"]:
-        logging.info(f"[Poly] кэш ({age:.0f}с назад): {len(POLY_CACHE['events'])} матчей")
-        return POLY_CACHE["events"]
-
-    t0 = time.time()
-    logging.info("[Poly] обновляю список матчей...")
-    all_events = []
-    for offset in range(0, 1000, 100):
-        url = "https://gamma-api.polymarket.com/events"
-        params = {"tag_slug": "esports", "active": "true", "closed": "false", "limit": 100, "offset": offset}
-        try:
-            res = session.get(url, params=params, timeout=15).json()
-            if not isinstance(res, list) or not res:
-                break
-
-            for ev in res:
-                title = ev.get("title", "")
-                names = split_title(title)
-                if not names:
-                    continue
-                t1, t2 = names
-                poly_url = f"https://polymarket.com/event/{ev.get('slug', '')}"
-
-                for m in ev.get("markets", []):
-                    if not m.get("active") or m.get("closed") or not is_moneyline(m):
-                        continue
-                    outcomes = json.loads(m.get("outcomes", '[]')) if isinstance(m.get("outcomes"), str) else m.get(
-                        "outcomes", [])
-                    tokens = json.loads(m.get("clobTokenIds", '[]')) if isinstance(m.get("clobTokenIds"),
-                                                                                   str) else m.get("clobTokenIds", [])
-
-                    if len(outcomes) != 2 or len(tokens) != 2:
-                        continue
-                    o0, o1 = str(outcomes[0]).strip(), str(outcomes[1]).strip()
-                    if {o0.lower(), o1.lower()} & {"over", "under"}:
-                        continue
-
-                    if o0.lower() == "yes":
-                        q = m.get("question", "").lower()
-                        in1, in2 = t1.lower() in q, t2.lower() in q
-                        if in1 == in2:
-                            continue
-                        if in2:
-                            tokens = [tokens[1], tokens[0]]
-                    else:
-                        tokens = resolve_outcomes([o0, o1], tokens, t1, t2)
-                        if not tokens:
-                            logging.debug(f"Poly: не сопоставил исходы {o0}/{o1} с '{title}'")
-                            continue
-
-                    all_events.append({
-                        "title": title, "team1": t1, "team2": t2, "tokens": tokens,
-                        "url": poly_url, "fees": bool(m.get("feesEnabled", True))
-                    })
-                    break
-            time.sleep(0.5)
-        except Exception as e:
-            logging.warning(f"Ошибка Poly API: {e}")
-            POLY_CACHE["last_fail"] = time.time()
-
-    unique_events = {f"{e['team1']}-{e['team2']}": e for e in all_events}
-
-    if not all_events:
-        POLY_CACHE["last_fail"] = time.time()
-        return POLY_CACHE["events"]
-
-    POLY_CACHE["events"] = list(unique_events.values())
-    POLY_CACHE["last_update"] = time.time()
-
-    logging.info(f"[Poly] загружено {len(POLY_CACHE['events'])} матчей за {time.time() - t0:.1f}с")
-    return POLY_CACHE["events"]
-
-
-def get_avg_execution_price(token_id, target_usd=50.0):
-    try:
-        res = session.get("https://clob.polymarket.com/book", params={"token_id": token_id}, timeout=5).json()
-        asks = sorted(res.get("asks", []), key=lambda x: float(x["price"]))
-        acc_usd, acc_shares = 0.0, 0.0
-        for ask in asks:
-            p, s = float(ask["price"]), float(ask["size"])
-            if acc_usd + (p * s) >= target_usd:
-                return target_usd / (acc_shares + (target_usd - acc_usd) / p)
-            acc_usd += (p * s)
-            acc_shares += s
-
-        if acc_usd >= 10:
-            logging.debug(f"Глубина стакана всего ${acc_usd:.0f}")
-            return acc_usd / acc_shares
-    except Exception:
-        pass
-    return 0.0
-
-
-def poly_effective_odd(price, fees_enabled=True):
-    if price <= 0:
-        return 0.0
-    rate = CONFIG["poly_fee_rate"] if fees_enabled else 0.0
-    return (1.0 / price) * (1.0 - rate * (1.0 - price))
-
-
-# ==========================================
-# 5. МАТЕМАТИКА И АЛЕРТЫ
-# ==========================================
-def check_arb(poly_odd, bookie_odd, arb_key, label, poly_url, bookie_url, bookie_name="Winline", format_note="",
-              gross_poly_price=None, is_live=False):
-    if poly_odd <= 1.0 or bookie_odd <= 1.0:
-        return None
-
-    margin = (1.0 / poly_odd) + (1.0 / bookie_odd)
-    roi = ((1.0 / margin) - 1.0) * 100
-    mode_tag = "🔴 LIVE" if is_live else "🕒 Прематч"
-    res = {"label": label, "margin": margin, "roi": roi, "status": "·", "mode": mode_tag}
-
-    if margin < 1.0 and roi >= CONFIG["min_roi"]:
-        now = time.time()
-        last_alert = ACTIVE_ARBS.get(arb_key, {}).get("last_alert", 0)
-
-        if now - last_alert < CONFIG["cooldown"]:
-            res["status"] = "⏳ кулдаун"
-            return res
-
-        if arb_key not in ACTIVE_ARBS:
-            ACTIVE_ARBS[arb_key] = {"start_time": now, "last_alert": 0, "miss_count": 0, "mode": mode_tag}
-        ACTIVE_ARBS[arb_key]["last_alert"] = now
-        ACTIVE_ARBS[arb_key]["miss_count"] = 0
-        ACTIVE_ARBS[arb_key]["mode"] = mode_tag
-
-        life_time = int(now - ACTIVE_ARBS[arb_key]["start_time"])
-        status = "🆕 НОВАЯ ВИЛКА" if life_time < 5 else f"🔥 ЖИВА {life_time} сек."
-        res["status"] = "🔥 ВИЛКА"
-
-        stake_poly = CONFIG["bankroll"] / (poly_odd * margin)
-        stake_bookie = CONFIG["bankroll"] / (bookie_odd * margin)
-        net_profit = (stake_poly * poly_odd) - CONFIG["bankroll"]
-
-        alert_text = (f"<b>{status}</b> | <b>{mode_tag}</b> [{bookie_name}]\n"
-                      f"{label}\n"
-                      f"Формат: {format_note}\n"
-                      f"ROI: <b>+{roi:.2f}%</b> | Профит: +${net_profit:.2f}\n"
-                      f"👉 <a href='{poly_url}'>Poly ({poly_odd:.2f} после комиссии)</a>: ${stake_poly:.2f}\n"
-                      f"👉 <a href='{bookie_url}'>{bookie_name} ({bookie_odd:.2f})</a>: ${stake_bookie:.2f}")
-
-        logging.info(
-            "\n" + alert_text.replace('<b>', '').replace('</b>', '').replace('<a href=', '').replace("'>", ' ').replace(
-                "</a>", '')
-        )
-
-        calc_params = None
-        if gross_poly_price and gross_poly_price > 0:
-            calc_params = f"p={gross_poly_price * 100:.1f}&w={bookie_odd}&b={CONFIG['bankroll']}&fee={CONFIG['poly_fee_rate'] * 100:.1f}&bk={bookie_name}"
-
-        send_tg_alert(alert_text, calc_params)
-
-    elif arb_key in ACTIVE_ARBS:
-        ACTIVE_ARBS[arb_key]["miss_count"] += 1
-        if ACTIVE_ARBS[arb_key]["miss_count"] >= 3:
-            life_time = int(time.time() - ACTIVE_ARBS[arb_key]["start_time"])
-            saved_mode = ACTIVE_ARBS[arb_key].get("mode", mode_tag)
-            send_tg_alert(f"📉 <b>ВИЛКА ЗАКРЫЛАСЬ ({life_time} сек.)</b> | {saved_mode}\n{label}")
-            del ACTIVE_ARBS[arb_key]
-
-    return res
-
-
-# ==========================================
-# 6A. ПАРСИНГ WINLINE (ASYNC)
-# ==========================================
-async def scrape_winline_matches(page, page_url):
-    matches_data = await page.evaluate(r"""() => {
-        const results = [];
-        const numRe = /^[0-9]+[.,][0-9]+$/;
-        const info = Array.from(document.querySelectorAll('body *'))
-            .filter(el => el.children.length === 0 && el.textContent && el.textContent.trim() !== '')
-            .map(el => {
-                const r = el.getBoundingClientRect();
-                return { t: el.textContent.trim(), l: r.left, r: r.right, cy: r.top + r.height / 2, w: r.width, h: r.height };
-            })
-            .filter(o => o.w > 0 && o.h > 0);
-
-        const labels = info.filter(o => 
-            (o.t === 'Матч' || o.t === 'Исход' || o.t === 'Победитель') && 
-            !/карт|раунд/i.test(o.t)
-        );
-
-        labels.forEach(lb => {
-            const cells = info
-                .filter(o => Math.abs(o.cy - lb.cy) < 12 && o.l >= lb.r - 1 && (numRe.test(o.t) || o.t === '-'))
-                .sort((a, b) => a.l - b.l);
-
-            if (cells.length < 2 || !numRe.test(cells[0].t) || !numRe.test(cells[1].t)) return;
-
-            const names = info
-                .filter(o => o.r <= lb.l + 1 && o.cy > lb.cy - 18 && o.cy < lb.cy + 28 && o.t.length >= 2 &&
-                             !/^[0-9.,\-\s]+$/.test(o.t) && !/^\+\d+$/.test(o.t) && !/^\d+[KКkк]$/.test(o.t) && 
-                             !/\d{1,2}:\d{2}/.test(o.t) && !/^\d{1,2}\.\d{2}(\.\d{2,4})?$/.test(o.t) &&
-                             !/карта|раунд|фора|тотал|сегодня|завтра|победитель/i.test(o.t))
-                .sort((a, b) => a.cy - b.cy);
-
-            if (names.length < 2) return;
-            const team2 = names.find(n => n.cy > names[0].cy + 8);
-            if (!team2) return;
-
-            results.push({ 
-                team1: names[0].t, 
-                team2: team2.t, 
-                odd1: parseFloat(cells[0].t.replace(',', '.')), 
-                odd2: parseFloat(cells[1].t.replace(',', '.')) 
-            });
-        });
-        return results.filter((v, i, a) => a.findIndex(v2 => v2.team1 === v.team1 && v2.team2 === v.team2) === i);
-    }""")
-    for m in matches_data:
-        m["url"] = page_url
-        m["bookie"] = "Winline"
-    return matches_data
-
-
-async def scrape_winline_page_full(page, name, url, max_steps=40):
-    found = {}
-    await page.mouse.move(600, 500)
-    await page.mouse.wheel(0, -100000)
-    await page.wait_for_timeout(1000)
-    stall = 0
-
-    is_tab_live = ("live" in name.lower()) or ("live" in url.lower())
-
-    for step in range(max_steps):
-        before = len(found)
-        matches = await scrape_winline_matches(page, url)
-        for m in matches:
-            m["is_live"] = m.get("is_live", False) or is_tab_live
-            found[f"{m['team1']}|{m['team2']}"] = m
-        stall = stall + 1 if len(found) == before else 0
-
-        if step and step % 15 == 0:
-            logging.info(f"[Winline] {name}: прокрутка {step}, найдено {len(found)}...")
-
-        if stall >= 5:
-            break
-        await page.mouse.wheel(0, 700)
-        await page.wait_for_timeout(350)
-
-    logging.debug(f"[Winline] {name}: собрано {len(found)} матчей.")
-    return list(found.values())
-
-
-# ==========================================
-# 6B. ПАРСИНГ 1WIN (ASYNC)
-# ==========================================
-async def scrape_1win_matches(page, page_url):
-    matches_data = await page.evaluate(r"""() => {
-        const results = [];
-        const oddRe = /^[1-9][0-9]*[.,][0-9]{1,2}$/;
-
-        const nodes = Array.from(document.querySelectorAll('body *'))
-            .filter(el => el.children.length === 0 && el.textContent && el.textContent.trim() !== '')
-            .map(el => {
-                const r = el.getBoundingClientRect();
-                return {
-                    t: el.textContent.trim(),
-                    l: r.left,
-                    r: r.right,
-                    top: r.top,
-                    cy: r.top + r.height / 2,
-                    w: r.width,
-                    h: r.height
-                };
-            })
-            .filter(o => o.w > 0 && o.h > 0 && o.top > 80);
-
-        const odds = nodes.filter(o => oddRe.test(o.t)).map(o => ({
-            ...o,
-            val: parseFloat(o.t.replace(',', '.'))
-        })).filter(o => o.val > 1.01 && o.val < 35.0);
-
-        const usedOdds = new Set();
-
-        for (let i = 0; i < odds.length; i++) {
-            if (usedOdds.has(i)) continue;
-            const o1 = odds[i];
-
-            const pairIdx = odds.findIndex((o2, idx) =>
-                idx !== i &&
-                !usedOdds.has(idx) &&
-                Math.abs(o2.cy - o1.cy) < 10 &&
-                o2.l > o1.r &&
-                (o2.l - o1.r) < 230
-            );
-
-            if (pairIdx === -1) continue;
-            const o2 = odds[pairIdx];
-
-            const middleOdd = odds.find((om, idx) =>
-                idx !== i && idx !== pairIdx &&
-                Math.abs(om.cy - o1.cy) < 10 &&
-                om.l > o1.r && om.r < o2.l
-            );
-            if (middleOdd) continue;
-
-            // Пропускаем рынки "Тотал / Фора" (Меньше/Больше, 31.5 и т.п.) — это не победитель матча
-            const isTotalRow = nodes.some(n =>
-                Math.abs(n.cy - o1.cy) < 10 && n.l > o1.l - 190 && n.r <= o2.r &&
-                n !== o1 && n !== o2 && /меньше|больше|тотал|фора|^[+-]?\d+\.5\b|under|over/i.test(n.t));
-            if (isTotalRow) continue;
-
-            const candidates = nodes.filter(n =>
-                n.r <= o1.l - 5 &&
-                n.l > 180 &&
-                Math.abs(n.cy - o1.cy) < 42 &&
-                n.t.length >= 2 &&
-                n.t.length <= 35 &&
-                !/^[0-9.,:+\-\/\s]+$/.test(n.t) &&
-                !/^\+\d+/.test(n.t) &&
-                !/\b(bo\d|map|карта|фора|тотал|live|лайв|период|раунд|матч|исход|1x2|п1|п2|все)\b/i.test(n.t) &&
-                !/^\d{1,2}:\d{2}$/.test(n.t) &&
-                !/^(п[12x]|[12x]|х[12]|победитель|исход)$/i.test(n.t)
-            ).sort((a, b) => a.cy - b.cy || a.l - b.l);
-
-            if (candidates.length < 2) continue;
-
-            const team1 = candidates[0];
-            const team2 = candidates.find(c =>
-                (Math.abs(c.cy - team1.cy) > 10 || Math.abs(c.l - team1.r) > 15) &&
-                c.t.toLowerCase() !== team1.t.toLowerCase()
-            );
-
-            if (!team2) continue;
-
-            usedOdds.add(i);
-            usedOdds.add(pairIdx);
-
-            results.push({
-                team1: team1.t,
-                team2: team2.t,
-                odd1: o1.val,
-                odd2: o2.val
-            });
-        }
-        return results.filter((v, idx, arr) => arr.findIndex(v2 => v2.team1 === v.team1 && v2.team2 === v.team2) === idx);
-    }""")
-    for m in matches_data:
-        m["url"] = page_url
-        m["bookie"] = "1win"
-    return matches_data
-
-
-JS_1WIN_COLLAPSED = r"""(skip) => {
-    // Свёрнутые группы турниров: заголовок = название + строка-подпись с игрой (CS2, Dota 2 ...) под ним.
-    // Строки-ссылки с числом и стрелкой ">" (ведут на другую страницу) подписи не имеют — их не трогаем.
-    const gameRe = /^(CS2|CS:?\s?GO|Dota\s?2|League of Legends|LoL|Valorant|Overwatch\s?2?|Rainbow Six.*|Mobile Legends.*|StarCraft.*|Call of Duty.*|Rocket League|King of Glory)$/i;
-    const oddRe = /^[1-9][0-9]*[.,][0-9]{1,2}$/;
-    const nodes = Array.from(document.querySelectorAll('body *'))
-        .filter(el => el.children.length === 0 && el.textContent && el.textContent.trim() !== '')
-        .map(el => { const r = el.getBoundingClientRect();
-            return { t: el.textContent.trim(), l: r.left, r: r.right, cy: r.top + r.height / 2, w: r.width, h: r.height }; })
-        .filter(o => o.w > 0 && o.h > 0);
-    const heads = [];
-    for (const g of nodes) {
-        if (!gameRe.test(g.t) || g.l < 180) continue;
-        const title = nodes.filter(n => n !== g && Math.abs(n.l - g.l) < 6 && g.cy - n.cy > 8 && g.cy - n.cy < 32 &&
-                                        n.t.length >= 3 && !gameRe.test(n.t))
-                           .sort((a, b) => b.cy - a.cy)[0];
-        if (!title) continue;
-        heads.push({ t: title.t, cy: (title.cy + g.cy) / 2, x: title.l + Math.min(120, title.w / 2) });
+    var sA, sB, R;
+    if (state.mode === 'bank') { R = amtUsd / margin; sA = R / oA; sB = R / oB; }
+    else if (state.mode === 'a') { sA = amtUsd * (1 + feeRate * (1 - price)); R = sA * oA; sB = R / oB; }   // введена сумма ОРДЕРА, комиссия сверху
+    else { sB = amtUsd; R = sB * oB; sA = R / oA; }
+
+    out.sA = sA; out.sB = sB; out.R = R; out.S = sA + sB; out.profit = R - out.S;
+    // sA — всего с комиссией; в поле ордера на Polymarket вводится меньшая сумма, комиссия добавляется сверху
+    out.order = sA / (1 + feeRate * (1 - price));
+    out.feeUsd = sA - out.order;
+    out.sharesBuy = out.order / price;
+    return out;
+  }
+
+  function render() {
+    var r = calc();
+
+    if (r && r.oA) {
+      el.pHint.innerHTML = 'Цена <b>' + fmt(r.price * 100, 1) + '¢</b> → брутто <b>' + fmt(r.gross, 3) +
+        '</b>, после комиссии <b>' + fmt(r.oA, 3) + '</b>';
+    } else {
+      el.pHint.textContent = '';
     }
-    heads.sort((a, b) => a.cy - b.cy);
-    for (let i = 0; i < heads.length; i++) {
-        const h = heads[i];
-        if (skip.includes(h.t)) continue;
-        if (h.cy < 100 || h.cy > window.innerHeight - 20) continue;
-        let collapsed;
-        if (i + 1 < heads.length) {
-            collapsed = heads[i + 1].cy - h.cy < 85;                 // шаг свёрнутых строк ~60px
-        } else {
-            if (window.innerHeight - h.cy < 140) continue;           // не видно что под ним — решим после прокрутки
-            collapsed = !nodes.some(n => oddRe.test(n.t) && n.cy > h.cy + 20 && n.cy < h.cy + 130 && n.l > 300);
-        }
-        if (collapsed) return { t: h.t, x: h.x, y: h.cy };
+
+    var empty = $('resEmpty'), body = $('resBody');
+    lastText = '';
+    el.copy.disabled = true;
+
+    if (!r || r.partial) {
+      empty.hidden = false; body.hidden = true;
+      empty.textContent = r && r.partial ? 'Введи коэффициент букмекера (больше 1).' : 'Введи цену на Polymarket и коэффициент букмекера.';
+      return;
     }
+    empty.hidden = true; body.hidden = false;
+
+    var good = r.roi > 0;
+    var badge = $('badge');
+    badge.className = 'badge ' + (good ? 'good' : 'bad');
+    badge.textContent = good ? 'Вилка есть' : 'Вилки нет';
+    var big = $('roi');
+    big.className = 'big ' + (good ? 'good' : 'bad');
+    big.textContent = (r.roi >= 0 ? '+' : '') + fmt(r.roi, 2) + '%';
+
+    $('aOdd').textContent = '× ' + fmt(r.oA, 3) + (r.feeRate ? ' (net)' : '');
+    $('bOdd').textContent = '× ' + fmt(r.oB, 3);
+    $('sMargin').textContent = fmt(r.margin, 4);
+
+    if (r.sA === undefined) {
+      $('profit').innerHTML = r.needRate ? 'Для ставки в рублях укажи курс ₽/$.' : 'Введи сумму, чтобы получить ставки.';
+      $('aStake').textContent = '—'; $('bStake').textContent = '—';
+      $('aMeta').textContent = ''; $('bMeta').textContent = '';
+      $('sTotal').textContent = '—'; $('sReturn').textContent = '—'; $('sFee').textContent = '—';
+      return;
+    }
+
+    $('profit').innerHTML = (r.profit >= 0 ? 'Гарантированный профит ' : 'Гарантированный убыток ') +
+      '<b>' + sgn(r.profit) + '</b>';
+    $('aStake').textContent = usd(r.order);
+    $('aMeta').textContent = (r.feeRate ? '+ комиссия ' + usd(r.feeUsd) + ' = ' + usd(r.sA) + ' всего · ' : '') +
+      '≈ ' + fmt(r.sharesBuy, 2) + ' акций по ' + fmt(r.price * 100, 1) + '¢';
+
+    var bText;
+    if (state.bCur === 'rub' && r.rate > 0) {
+      $('bStake').textContent = rub(r.sB * r.rate);
+      $('bMeta').textContent = '≈ ' + usd(r.sB) + ' по курсу ' + fmt(r.rate, 2);
+      bText = rub(r.sB * r.rate) + ' (' + usd(r.sB) + ')';
+    } else {
+      $('bStake').textContent = usd(r.sB);
+      $('bMeta').textContent = state.bCur === 'rub' ? 'Укажи курс ₽/$, чтобы увидеть рубли' :
+        (r.rate > 0 ? '≈ ' + rub(r.sB * r.rate) : '');
+      bText = usd(r.sB);
+    }
+    $('sTotal').textContent = usd(r.S);
+    $('sReturn').textContent = usd(r.R);
+    $('sFee').textContent = r.feeRate ? usd(r.feeUsd) : 'нет';
+
+    lastText =
+      'Вилка: ' + (good ? '+' : '') + fmt(r.roi, 2) + '% | профит ' + sgn(r.profit) + '\n' +
+      'Poly: ввести в ордер ' + usd(r.order) + (r.feeRate ? ' (+комиссия ' + usd(r.feeUsd) + ' = ' + usd(r.sA) + ' всего)' : '') + ' @ ' + fmt(r.price * 100, 1) + '¢ (кэф ' + fmt(r.oA, 3) + (r.feeRate ? ' после комиссии' : '') + ')\n' +
+      'Букмекер: ' + bText + ' @ ' + fmt(r.oB, 2) + '\n' +
+      'Банк: ' + usd(r.S) + ' → вернётся ' + usd(r.R);
+    el.copy.disabled = false;
+  }
+
+  function onChange() { save(); render(); }
+
+  /* =====================================================
+     МОИ СТАВКИ: список ставок на две команды
+     ===================================================== */
+  var BKEY = 'arbcalc_bets_v2';
+  var DEF_A = 'Команда А', DEF_B = 'Команда Б';
+  var bf = { rate: $('b_rate'), fee: $('b_fee'), nameA: $('b_nameA'), nameB: $('b_nameB'),
+             eqA: $('b_eqA'), eqB: $('b_eqB') };
+  var listEl = $('betsList');
+  var bets = [];
+  var seq = 0;
+  var lastBets = null;     // последний валидный расчёт (для сохранения в историю)
+  var editId = null;       // id записи истории, которую правим
+
+  function nameOf(s) {
+    var v = (s === 'a' ? bf.nameA : bf.nameB).value.trim();
+    return v || (s === 'a' ? DEF_A : DEF_B);
+  }
+  function newBet(side, cur) {
+    var c = cur || (side === 'a' ? 'usd' : 'rub');
+    return { id: 'r' + (++seq), side: side, odds: '', amt: '', cur: c, poly: c === 'usd', pt: false };
+  }
+  function defaultBets() { return [newBet('a', 'usd'), newBet('b', 'rub')]; }
+  function cleanBet(b) {
+    if (!b || typeof b !== 'object') return null;
+    return { id: 'r' + (++seq), side: b.side === 'b' ? 'b' : 'a',
+      odds: typeof b.odds === 'string' ? b.odds : '', amt: typeof b.amt === 'string' ? b.amt : '',
+      cur: b.cur === 'usd' ? 'usd' : 'rub', poly: !!b.poly, pt: !!b.pt };
+  }
+  function betById(id) {
+    for (var i = 0; i < bets.length; i++) if (bets[i].id === id) return bets[i];
     return null;
-}"""
+  }
 
-
-async def expand_1win_groups(page, clicked, max_clicks=15):
-    """Раскрывает свёрнутые турниры в текущем окне. clicked — заголовки, которые уже кликали."""
-    n = 0
-    while n < max_clicks:
-        tgt = await page.evaluate(JS_1WIN_COLLAPSED, list(clicked))
-        if not tgt:
-            break
-        clicked.add(tgt["t"])
-        await page.mouse.move(tgt["x"], tgt["y"], steps=3)
-        await page.mouse.click(tgt["x"], tgt["y"])
-        await page.wait_for_timeout(350)
-        n += 1
-    if n:
-        logging.debug(f"[1win] раскрыто групп: {n}")
-    return n
-
-
-async def scrape_1win_page_full(page, name, url, max_steps=35):
-    found = {}
-    await page.mouse.move(700, 500)
-    await page.mouse.wheel(0, -100000)
-    await page.wait_for_timeout(1000)
-
-    is_tab_live = ("live" in name.lower()) or ("live" in url.lower())
-
-    stall = 0
-    clicked = set()
-    for step in range(max_steps):
-        before = len(found)
-        await expand_1win_groups(page, clicked)
-        matches = await scrape_1win_matches(page, url)
-        for m in matches:
-            m["is_live"] = m.get("is_live", False) or is_tab_live
-            found[f"{m['team1']}|{m['team2']}"] = m
-
-        stall = stall + 1 if len(found) == before else 0
-        if stall >= 5:
-            break
-
-        await page.mouse.wheel(0, 650)
-        await page.wait_for_timeout(400)
-
-    logging.debug(f"[1win] {name}: собрано {len(found)} матчей.")
-    return list(found.values())
-
-
-# ==========================================
-# 6C. ПАРСИНГ CSGOPOSITIVE (ASYNC: LIVE + UPCOMING СЛАЙДЕР)
-# ==========================================
-JS_EXTRACT_POSITIVE = r"""() => {
-    const results = [];
-    // На CSGOPositive коэффициенты могут иметь 2 или 3 знака после точки (1.211, 2.50 или x1.211)
-    const oddRe = /^[x×]?\s*([1-9][0-9]*[.,][0-9]{2,3})$/i;
-
-    const nodes = Array.from(document.querySelectorAll('body *'))
-        .filter(el => el.children.length === 0 && el.textContent && el.textContent.trim() !== '')
-        .map(el => {
-            const r = el.getBoundingClientRect();
-            return {
-                t: el.textContent.trim(),
-                l: r.left,
-                r: r.right,
-                top: r.top + window.scrollY,
-                cy: r.top + window.scrollY + r.height / 2,
-                cx: r.left + r.width / 2,
-                w: r.width,
-                h: r.height
-            };
-        })
-        .filter(o => o.w > 0 && o.h > 0);
-
-    // Находим координаты секций UPCOMING MATCHES и FINISHED MATCHES
-    const _uh = (() => { const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n;
-        while ((n = w.nextNode())) {
-            if (!/upcoming\s+matches/i.test((n.nodeValue || '').replace(/ /g, ' '))) continue;
-            const rg = document.createRange(); rg.selectNodeContents(n);
-            const r = rg.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) return { el: n.parentElement, r };
-        } return null; })();
-    const upcomingHdr = _uh ? { top: _uh.r.top + window.scrollY } : null;
-    const finishedHdr = nodes.find(n => /^FINISHED MATCHES$/i.test(n.t));
-
-    const upcomingTop = upcomingHdr ? upcomingHdr.top : 999999;
-    const finishedTop = finishedHdr ? finishedHdr.top : 999999;
-
-    // Отбираем все видимые коэффициенты (выше блока FINISHED MATCHES)
-    const odds = nodes
-        .filter(n => n.top < finishedTop - 10 && oddRe.test(n.t))
-        .map(n => {
-            const m = n.t.match(oddRe);
-            return { ...n, val: parseFloat(m[1].replace(',', '.')) };
-        })
-        .filter(o => o.val > 1.001 && o.val < 50.0);
-
-    const used = new Set();
-
-    // Группируем коэффициенты в пары (П1 и П2 находятся на одной горизонтальной линии cy)
-    for (let i = 0; i < odds.length; i++) {
-        if (used.has(i)) continue;
-        const o1 = odds[i];
-
-        // Ищем парный коэффициент справа в пределах одной карточки матча (ширина карточки ~250-550px)
-        let bestIdx = -1;
-        let bestDist = 9999;
-        for (let j = 0; j < odds.length; j++) {
-            if (i === j || used.has(j)) continue;
-            const o2 = odds[j];
-            const dy = Math.abs(o2.cy - o1.cy);
-            const dx = o2.l - o1.r;
-            if (dy < 18 && dx > 40 && dx < 520 && dx < bestDist) {
-                bestDist = dx;
-                bestIdx = j;
-            }
-        }
-
-        if (bestIdx === -1) continue;
-        const o2 = odds[bestIdx];
-
-        // Ищем название Команды 1 (над или рядом с первым кэфом o1)
-        const isTeamText = (txt) => {
-            if (oddRe.test(txt)) return false;
-            if (/^(LIVE|STREAM|LOSE|WIN|BO[1235]|VS|MAP|MATCH)$/i.test(txt)) return false;
-            if (/^[0-9:.,+\-\/\s]+$/.test(txt)) return false;
-            if (/^\d+\s+(OCT|NOV|DEC|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP)/i.test(txt)) return false;
-            return txt.length >= 2 && txt.length <= 32;
-        };
-
-        // В Live-карточках имя команды прямо над кэфом (на 15-45px выше, по тому же X).
-        // В Upcoming-строках имя команды тоже прямо над кэфом (на 12-35px выше, по тому же X).
-        const findTeamForOdd = (oddObj) => {
-            const cands = nodes.filter(n =>
-                isTeamText(n.t) &&
-                n.cy < oddObj.cy - 4 &&
-                n.cy > oddObj.cy - 65 &&
-                Math.abs(n.cx - oddObj.cx) < 95
-            ).sort((a, b) => Math.abs(oddObj.cy - a.cy) - Math.abs(oddObj.cy - b.cy));
-            return cands.length ? cands[0].t : null;
-        };
-
-        const team1 = findTeamForOdd(o1);
-        const team2 = findTeamForOdd(o2);
-
-        if (!team1 || !team2 || team1.toLowerCase() === team2.toLowerCase()) continue;
-
-        used.add(i);
-        used.add(bestIdx);
-
-        const isLive = o1.top < upcomingTop;
-        results.push({
-            team1: team1,
-            team2: team2,
-            odd1: o1.val,
-            odd2: o2.val,
-            is_live: isLive
+  function saveBets() {
+    try {
+      localStorage.setItem(BKEY, JSON.stringify({
+        view: view, rate: bf.rate.value, fee: bf.fee.value, nameA: bf.nameA.value, nameB: bf.nameB.value,
+        eqA: bf.eqA.value, eqB: bf.eqB.value, bets: bets
+      }));
+    } catch (e) {}
+  }
+  function loadBets() {
+    try {
+      var o = JSON.parse(localStorage.getItem(BKEY) || 'null');
+      if (o && typeof o === 'object') {
+        if (o.view === 'calc' || o.view === 'bets' || o.view === 'hist') view = o.view;
+        ['rate', 'fee', 'nameA', 'nameB', 'eqA', 'eqB'].forEach(function (k) {
+          if (typeof o[k] === 'string') bf[k].value = o[k];
         });
+        if (Array.isArray(o.bets)) bets = o.bets.map(cleanBet).filter(Boolean).slice(0, 60);
+      }
+    } catch (e) {}
+    if (!bets.length) bets = defaultBets();
+  }
+
+  function rowHtml(b) {
+    return '<div class="bet" data-id="' + esc(b.id) + '">' +
+      '<div class="bgrid">' +
+        '<div class="sel"><select class="f-side" aria-label="Команда">' +
+          '<option value="a"' + (b.side === 'a' ? ' selected' : '') + '>' + esc(nameOf('a')) + '</option>' +
+          '<option value="b"' + (b.side === 'b' ? ' selected' : '') + '>' + esc(nameOf('b')) + '</option>' +
+        '</select></div>' +
+        '<div class="inp"><input class="f-odds" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="2.39" aria-label="Коэффициент" value="' + esc(b.odds) + '"></div>' +
+        '<div class="inp"><input class="f-amt" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="100" aria-label="Сумма" value="' + esc(b.amt) + '"></div>' +
+        '<div class="sel"><select class="f-cur" aria-label="Валюта">' +
+          '<option value="usd"' + (b.cur === 'usd' ? ' selected' : '') + '>$</option>' +
+          '<option value="rub"' + (b.cur === 'rub' ? ' selected' : '') + '>₽</option>' +
+        '</select></div>' +
+        '<button type="button" class="xbtn" aria-label="Удалить ставку">×</button>' +
+      '</div>' +
+      '<div class="rowmeta">' +
+        '<label class="polychk"><input type="checkbox" class="f-poly"' + (b.poly ? ' checked' : '') + '> Poly (+комиссия сверху)</label>' +
+        '<span class="rpay"></span>' +
+      '</div></div>';
+  }
+  function renderRows() { listEl.innerHTML = bets.map(rowHtml).join(''); }
+
+  function refreshNames() {
+    var sels = listEl.querySelectorAll('.f-side');
+    for (var i = 0; i < sels.length; i++) {
+      sels[i].options[0].textContent = nameOf('a');
+      sels[i].options[1].textContent = nameOf('b');
     }
+    $('bEqLA').textContent = 'Кэф докупки: ' + nameOf('a');
+    $('bEqLB').textContent = 'Кэф докупки: ' + nameOf('b');
+  }
 
-    return results;
-}"""
-
-
-# Ищет в секции UPCOMING MATCHES: стрелку ">", стрелку "<" и точки-пагинатор.
-# Возвращает КООРДИНАТЫ (клик делаем настоящей мышью, а не el.click()).
-JS_POSITIVE_CONTROLS = r"""() => {
-    const vis = (r) => r.width > 0 && r.height > 0;
-    const _uh = (() => { const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n;
-        while ((n = w.nextNode())) {
-            if (!/upcoming\s+matches/i.test((n.nodeValue || '').replace(/ /g, ' '))) continue;
-            const rg = document.createRange(); rg.selectNodeContents(n);
-            const r = rg.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) return { el: n.parentElement, r };
-        } return null; })();
-    if (!_uh) return { hdr: null };
-    const hdr = _uh.el, hr = _uh.r;
-    const hy = hr.top + hr.height / 2;
-
-    const isDisabled = (el) => {
-        let e = el;
-        for (let i = 0; i < 4 && e; i++, e = e.parentElement) {
-            if (e.disabled || e.getAttribute('aria-disabled') === 'true') return true;
-            if (/disabled/i.test(e.className && e.className.toString ? e.className.toString() : '')) return true;
-            const op = parseFloat(getComputedStyle(e).opacity);
-            if (op < 0.45) return true;
+  function betsCalc() {
+    var rate = num(bf.rate.value), hasRate = rate > 0;
+    var f = num(bf.fee.value), fr = (f >= 0 && f < 50) ? f / 100 : 0;
+    var c = { rate: rate, hasRate: hasRate, rows: [], needRate: false, skipped: 0,
+              T: 0, PA: 0, PB: 0, SA: 0, SB: 0, nA: 0, nB: 0 };
+    bets.forEach(function (b) {
+      var o = num(b.odds), a = num(b.amt), info = { ok: false, text: '' };
+      if (o > 1 && a > 0) {
+        if (b.cur === 'rub' && !hasRate) {
+          c.needRate = true; c.skipped++; info.text = 'нужен курс';
+        } else {
+          var u = b.cur === 'rub' ? a / rate : a;
+          // Poly: u — сумма ордера («Стоимость»), комиссия платится сверху: u·ставка·(1−p), p = 1/кэф
+          var fee = b.poly ? u * fr * (1 - 1 / o) : 0;
+          var cost = u + fee;
+          var pay = u * o;
+          info = { ok: true, usd: cost, pay: pay,
+                   text: 'выплата ' + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') +
+                         (fee > 0 ? ' · комиссия ' + usd(fee) : '') };
+          c.T += cost;
+          if (b.side === 'a') { c.PA += pay; c.SA += cost; c.nA++; }
+          else { c.PB += pay; c.SB += cost; c.nB++; }
         }
-        return false;
-    };
-    const info = (el, how) => {
-        const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height,
-                 disabled: isDisabled(el), how,
-                 html: (el.outerHTML || '').slice(0, 160) };
-    };
-    const clickable = (el) => {
-        const cs = getComputedStyle(el);
-        return el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' ||
-               cs.cursor === 'pointer' || el.tabIndex >= 0;
-    };
-
-    // Кандидаты: маленькие кликабельные элементы в строке заголовка справа от него
-    const cands = Array.from(document.querySelectorAll('button, [role="button"], a, div, span, svg'))
-        .filter(e => {
-            const r = e.getBoundingClientRect();
-            return vis(r) && r.width >= 14 && r.width <= 80 && r.height >= 14 && r.height <= 80 &&
-                   Math.abs(r.top + r.height / 2 - hy) < 45 && r.left > hr.right + 20 && clickable(e);
-        });
-    // убираем вложенные (оставляем самый внешний кликабельный)
-    const outer = cands.filter(e => !cands.some(o => o !== e && o.contains(e)));
-    outer.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-
-    let next = null, prev = null;
-    // по SVG-стрелке вправо
-    for (const p of document.querySelectorAll('path')) {
-        const d = (p.getAttribute('d') || '').replace(/\s+/g, '');
-        if (/M9,?5l7,?7-7,?7/.test(d) || /M8\.59,?16\.59/.test(d) || /M10,?6/.test(d)) {
-            let e = p;
-            for (let i = 0; i < 6 && e.parentElement; i++) {
-                e = e.parentElement;
-                if (clickable(e) && vis(e.getBoundingClientRect())) { next = info(e, 'svg-path'); break; }
-            }
-            if (next) break;
-        }
-    }
-    if (outer.length >= 2) {
-        prev = info(outer[outer.length - 2], 'row-prev');
-        if (!next) next = info(outer[outer.length - 1], 'row-rightmost');
-    } else if (outer.length === 1 && !next) {
-        next = info(outer[0], 'row-single');
-    }
-
-    // Точки пагинации: ≥3 одинаковых маленьких элементов на одной горизонтали
-    const small = Array.from(document.querySelectorAll('button, span, div, li')).filter(e => {
-        const r = e.getBoundingClientRect();
-        return vis(r) && r.width >= 4 && r.width <= 40 && r.height >= 4 && r.height <= 16 &&
-               e.children.length === 0 && r.top > hr.top;
+      }
+      c.rows.push(info);
     });
-    const rows = {};
-    small.forEach(e => {
-        const r = e.getBoundingClientRect();
-        const k = Math.round((r.top + r.height / 2) / 6);
-        (rows[k] = rows[k] || []).push(e);
+    c.n = c.nA + c.nB;
+    return c;
+  }
+
+  function renderBets() {
+    var c = betsCalc();
+    var hasRate = c.hasRate, rate = c.rate;
+
+    var rowEls = listEl.querySelectorAll('.bet');
+    for (var i = 0; i < rowEls.length && i < c.rows.length; i++) {
+      rowEls[i].querySelector('.rpay').textContent = c.rows[i].text;
+    }
+    refreshNames();
+
+    var empty = $('bEmpty'), body = $('bBody');
+    lastBets = null;
+    if (!c.n) {
+      empty.hidden = false; body.hidden = true;
+      empty.textContent = c.needRate ? 'Есть ставки в рублях: укажи курс USD/RUB.'
+                                     : 'Добавь ставки: кэф больше 1 и сумма.';
+      $('bSave').disabled = true;
+      return;
+    }
+    empty.hidden = true; body.hidden = false;
+
+    var p1 = c.PA - c.T, p2 = c.PB - c.T;
+    var mn = Math.min(p1, p2), mx = Math.max(p1, p2);
+
+    var kind = mn > 0 ? 'good' : (mx > 0 ? 'warn' : 'bad');
+    var kindText = kind === 'good' ? 'Гарантированный профит' : kind === 'warn' ? 'Есть риск убытка' : 'Убыток в обоих исходах';
+    var badge = $('bBadge'), big = $('bBig');
+    badge.className = 'badge ' + kind; badge.textContent = kindText;
+    big.className = 'big ' + kind; big.textContent = sgn(mn);
+    $('bSub').innerHTML = 'В худшем исходе · ROI <b>' + (mn >= 0 ? '+' : '−') + fmt(Math.abs(mn / c.T * 100), 2) + '%</b>';
+
+    var warn = $('bWarn');
+    if (c.skipped) {
+      warn.hidden = false;
+      warn.textContent = 'Не учтено ставок в рублях: ' + c.skipped + '. Укажи курс USD/RUB.';
+    } else { warn.hidden = true; warn.textContent = ''; }
+
+    $('bO1n').textContent = 'Победит ' + nameOf('a');
+    $('bO2n').textContent = 'Победит ' + nameOf('b');
+    var o1 = $('bO1'), o2 = $('bO2');
+    o1.textContent = sgn(p1); o1.className = 'stake ' + cls(p1);
+    o2.textContent = sgn(p2); o2.className = 'stake ' + cls(p2);
+    $('bO1r').textContent = (hasRate ? sgnRub(p1 * rate) + ' · ' : '') + 'вложено ' + usd(c.SA) + ', ставок: ' + c.nA;
+    $('bO2r').textContent = (hasRate ? sgnRub(p2 * rate) + ' · ' : '') + 'вложено ' + usd(c.SB) + ', ставок: ' + c.nB;
+
+    $('bTotal').textContent = usd(c.T) + (hasRate ? ' (' + rub(c.T * rate) + ')' : '');
+    $('bBest').textContent = sgn(mx);
+
+    // выравнивание: докупаем на сторону с меньшим профитом
+    var eq = $('bEq');
+    var diff = p1 - p2;
+    if (Math.abs(diff) < 0.01) {
+      eq.innerHTML = 'Исходы уже выровнены: профит ≈ <b>' + sgn(mn) + '</b> в любом исходе.';
+    } else {
+      var weak = diff < 0 ? 'a' : 'b';
+      var wName = nameOf(weak);
+      var ov = num((weak === 'a' ? bf.eqA : bf.eqB).value);
+      var avgO = weak === 'a' ? (c.SA > 0 ? c.PA / c.SA : 0) : (c.SB > 0 ? c.PB / c.SB : 0);
+      var o = ov > 1 ? ov : avgO;
+      if (o > 1) {
+        var x = Math.abs(diff) / o;
+        eq.innerHTML = 'Чтобы выровнять, докупи на <b>' + esc(wName) + '</b> ' + usd(x) +
+          (hasRate ? ' (' + rub(x * rate) + ')' : '') + ' по кэфу ' + fmt(o, 2) +
+          '. Профит станет <b>' + sgn(mx - x) + '</b> в любом исходе.';
+      } else {
+        eq.innerHTML = 'Чтобы выровнять, укажи кэф докупки на <b>' + esc(wName) + '</b> (поле ниже).';
+      }
+    }
+
+    lastBets = { p1: p1, p2: p2, total: c.T, kind: kind, kindText: kindText,
+                 sa: c.SA, sb: c.SB, na: c.nA, nb: c.nB };
+    $('bSave').disabled = false;
+  }
+
+  function onBetsChange() { saveBets(); renderBets(); }
+
+  /* ---------- события списка ставок ---------- */
+  listEl.addEventListener('input', function (e) {
+    var row = e.target.closest('.bet');
+    if (!row) return;
+    var b = betById(row.getAttribute('data-id'));
+    if (!b) return;
+    if (e.target.classList.contains('f-odds')) b.odds = e.target.value;
+    else if (e.target.classList.contains('f-amt')) b.amt = e.target.value;
+    else return;
+    onBetsChange();
+  });
+  listEl.addEventListener('change', function (e) {
+    var row = e.target.closest('.bet');
+    if (!row) return;
+    var b = betById(row.getAttribute('data-id'));
+    if (!b) return;
+    var t = e.target;
+    if (t.classList.contains('f-side')) {
+      b.side = t.value === 'b' ? 'b' : 'a';
+    } else if (t.classList.contains('f-cur')) {
+      b.cur = t.value === 'usd' ? 'usd' : 'rub';
+      if (!b.pt) { b.poly = b.cur === 'usd'; row.querySelector('.f-poly').checked = b.poly; }
+    } else if (t.classList.contains('f-poly')) {
+      b.poly = t.checked; b.pt = true;
+    } else { return; }
+    onBetsChange();
+  });
+  listEl.addEventListener('click', function (e) {
+    var x = e.target.closest('.xbtn');
+    if (!x) return;
+    var row = x.closest('.bet');
+    var id = row && row.getAttribute('data-id');
+    bets = bets.filter(function (b) { return b.id !== id; });
+    renderRows(); refreshNames(); onBetsChange();
+  });
+
+  $('bAdd').addEventListener('click', function () {
+    if (bets.length >= 60) return;
+    var last = bets[bets.length - 1];
+    var side = last && last.side === 'a' ? 'b' : 'a';
+    var cur = null;
+    for (var i = bets.length - 1; i >= 0; i--) { if (bets[i].side === side) { cur = bets[i].cur; break; } }
+    if (!cur) cur = last ? (last.cur === 'usd' ? 'rub' : 'usd') : (side === 'a' ? 'usd' : 'rub');
+    bets.push(newBet(side, cur));
+    renderRows(); refreshNames(); onBetsChange();
+  });
+
+  $('bGo').addEventListener('click', function () {
+    var a = document.activeElement;
+    if (a && a.blur) a.blur();
+    renderBets();
+    haptic(lastBets ? 'success' : 'warning');
+    try { var t = $('bResCard'); if (t && t.scrollIntoView) t.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {}
+  });
+
+  ['rate', 'fee', 'eqA', 'eqB'].forEach(function (k) { bf[k].addEventListener('input', onBetsChange); });
+  ['nameA', 'nameB'].forEach(function (k) {
+    bf[k].addEventListener('input', function () { refreshNames(); onBetsChange(); });
+  });
+
+  /* =====================================================
+     ИСТОРИЯ
+     ===================================================== */
+  var HKEY = 'arbcalc_hist_v1';
+  var hist = [];
+  function loadHist() {
+    try {
+      var a = JSON.parse(localStorage.getItem(HKEY) || '[]');
+      if (Array.isArray(a)) hist = a;
+    } catch (e) {}
+  }
+  function saveHist() {
+    try { localStorage.setItem(HKEY, JSON.stringify(hist.slice(0, 300))); return true; }
+    catch (e) { return false; }
+  }
+  function updateTabCount() {
+    $('tabHist').textContent = hist.length ? 'История (' + hist.length + ')' : 'История';
+  }
+  function realized(r) { return r.result === 'a' ? r.p1 : r.result === 'b' ? r.p2 : null; }
+  function fmtDate(ts) {
+    try {
+      return new Date(ts).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    } catch (e) { return ''; }
+  }
+  function recTitle(r) { return r.title ? r.title : 'Без названия'; }
+  function sideName(r, s) {
+    if (r.bets) {
+      var n = r.names || {};
+      var v = n[s] ? String(n[s]).trim() : '';
+      return v || (s === 'a' ? DEF_A : DEF_B);
+    }
+    return s === 'a' ? 'A (Poly)' : 'B (букмекер)';
+  }
+  function recMeta(r) {
+    if (r.bets) {
+      return sideName(r, 'a') + ': ' + (r.na || 0) + ' ст. на ' + usd(r.sa || 0) + ' · ' +
+             sideName(r, 'b') + ': ' + (r.nb || 0) + ' ст. на ' + usd(r.sb || 0);
+    }
+    var f = r.f || {};
+    var wTxt = r.cur === 'rub' ? fmt(num(f.wStake) || 0, 0) + ' ₽' : usd(num(f.wStake) || 0);
+    return 'Poly ' + usd(num(f.pStake) || 0) + ' @ ' + (f.pPrice || '?') + '¢ · букмекер ' + wTxt +
+      ' @ ' + (f.wOdd || '?');
+  }
+
+  function renderHist() {
+    updateTabCount();
+    var list = $('histList');
+    var empty = $('hEmpty'), sum = $('hSum'), btns = $('hBtns');
+
+    if (!hist.length) {
+      empty.hidden = false; sum.hidden = true; btns.hidden = true; list.innerHTML = '';
+      return;
+    }
+    empty.hidden = true; sum.hidden = false; btns.hidden = false;
+
+    var real = 0, closed = 0, pMin = 0, pMax = 0, pending = 0;
+    hist.forEach(function (r) {
+      var v = realized(r);
+      if (v === null) { pending++; pMin += Math.min(r.p1, r.p2); pMax += Math.max(r.p1, r.p2); }
+      else { closed++; real += v; }
     });
-    let dots = [];
-    Object.values(rows).forEach(g => { if (g.length >= 3 && g.length <= 30 && g.length > dots.length) dots = g; });
-    dots.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    var hr = $('hReal');
+    hr.textContent = closed ? sgn(real) : '—';
+    hr.className = 'v ' + (closed ? cls(real) : '');
+    $('hClosed').textContent = closed + ' из ' + hist.length;
+    $('hPendMin').textContent = pending ? sgn(pMin) : '—';
+    $('hPendMax').textContent = pending ? sgn(pMax) : '—';
 
-    return {
-        hdr: { x: hr.left, y: hy, scrollY: window.scrollY },
-        next, prev,
-        dots: dots.map(e => { const r = e.getBoundingClientRect();
-            return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width }; }),
-        vw: window.innerWidth, vh: window.innerHeight
+    var html = '';
+    hist.forEach(function (r) {
+      var v = realized(r);
+      var res;
+      if (v === null) {
+        res = '<span class="badge ' + esc(r.kind) + '">' + esc(r.kindText) + '</span> ' +
+          'мин <b class="' + cls(Math.min(r.p1, r.p2)) + '">' + sgn(Math.min(r.p1, r.p2)) + '</b> · ' +
+          'макс <b class="' + cls(Math.max(r.p1, r.p2)) + '">' + sgn(Math.max(r.p1, r.p2)) + '</b>';
+      } else {
+        res = 'Итог: выиграл ' + esc(sideName(r, r.result)) + ' → <b class="' + cls(v) + '">' + sgn(v) + '</b>';
+      }
+      html += '<div class="hitem" data-id="' + esc(r.id) + '">' +
+        '<div class="htop"><span class="htitle">' + esc(recTitle(r)) + '</span><span class="hdate">' + esc(fmtDate(r.ts)) + '</span></div>' +
+        '<div class="hmeta">' + esc(recMeta(r)) + '</div>' +
+        '<div class="hres">' + res + '</div>' +
+        '<div class="hbtns">' +
+          '<button class="mini" data-act="a" aria-pressed="' + (r.result === 'a') + '">' + esc(sideName(r, 'a')) + ' выиграл</button>' +
+          '<button class="mini" data-act="b" aria-pressed="' + (r.result === 'b') + '">' + esc(sideName(r, 'b')) + ' выиграл</button>' +
+          '<button class="mini" data-act="open">Открыть</button>' +
+          '<button class="mini danger" data-act="del">Удалить</button>' +
+        '</div></div>';
+    });
+    list.innerHTML = html;
+  }
+
+  function askConfirm(text, cb) {
+    try {
+      if (tg && tg.showConfirm) { tg.showConfirm(text, function (ok) { if (ok) cb(); }); return; }
+    } catch (e) {}
+    if (window.confirm(text)) cb();
+  }
+
+  function findRec(id) {
+    for (var i = 0; i < hist.length; i++) if (hist[i].id === id) return i;
+    return -1;
+  }
+
+  function currentTitle() {
+    var a = bf.nameA.value.trim(), b = bf.nameB.value.trim();
+    return a && b ? a + ' vs ' + b : (a || b);
+  }
+
+  function saveToHistory() {
+    if (!lastBets) return;
+    var idx = editId ? findRec(editId) : -1;
+    var data = {
+      title: currentTitle(),
+      bets: bets.map(function (b) { return { side: b.side, odds: b.odds, amt: b.amt, cur: b.cur, poly: b.poly, pt: b.pt }; }),
+      rate: bf.rate.value, fee: bf.fee.value, names: { a: bf.nameA.value.trim(), b: bf.nameB.value.trim() },
+      p1: lastBets.p1, p2: lastBets.p2, total: lastBets.total, kind: lastBets.kind, kindText: lastBets.kindText,
+      sa: lastBets.sa, sb: lastBets.sb, na: lastBets.na, nb: lastBets.nb
     };
-}"""
-
-
-async def _positive_extract(page, url, found):
-    """Забирает матчи и возвращает (всего_в_кадре, новых)."""
-    batch = await page.evaluate(JS_EXTRACT_POSITIVE)
-    new = 0
-    for m in batch:
-        m["url"] = url
-        m["bookie"] = "CSGOPositive"
-        key = f"{m['team1']}|{m['team2']}"
-        if key not in found:
-            found[key] = m
-            new += 1
-        else:
-            # если матч уже был, но теперь пришёл с is_live — не теряем флаг
-            found[key]["is_live"] = found[key].get("is_live", False) or m.get("is_live", False)
-    return batch, new
-
-
-async def _positive_wait_change(page, before_sig, timeout_ms=3500):
-    """Ждём, пока слайд реально сменится (подпись изменится)."""
-    waited = 0
-    while waited < timeout_ms:
-        await page.wait_for_timeout(350)
-        waited += 350
-        batch = await page.evaluate(JS_EXTRACT_POSITIVE)
-        sig = tuple(sorted(f"{m['team1']}|{m['team2']}" for m in batch))
-        if sig and sig != before_sig:
-            await page.wait_for_timeout(300)  # дорисовка анимации
-            return True
-    return False
-
-
-async def click_next_positive_slide(page, slide_idx, before_sig, ctrl=None):
-    """
-    Пробует по очереди несколько способов листания.
-    Возвращает название сработавшего способа или None, если слайд не сменился.
-    """
-    ctrl = ctrl or await page.evaluate(JS_POSITIVE_CONTROLS)
-    if not ctrl or not ctrl.get("hdr"):
-        logging.warning("[CSGOPositive] не найден заголовок UPCOMING MATCHES")
-        return None
-
-    next_btn = ctrl.get("next")
-    dots = ctrl.get("dots") or []
-    row_y = ctrl["hdr"]["y"] + 140  # примерно середина карточек под заголовком
-    vw = ctrl.get("vw", 1440)
-
-    # Стрелка уже неактивна -> дальше листать некуда
-    if next_btn and next_btn["disabled"] and not dots:
-        logging.info("[CSGOPositive] стрелка '>' неактивна — конец слайдера")
-        return None
-
-    strategies = []
-    if next_btn and not next_btn["disabled"]:
-        strategies.append(("клик по '>' (" + next_btn["how"] + ")", "click", next_btn))
-    if dots and slide_idx + 1 < len(dots):
-        strategies.append((f"клик по точке {slide_idx + 2}/{len(dots)}", "click", dots[slide_idx + 1]))
-    strategies.append(("свайп мышью", "drag", None))
-    strategies.append(("клавиша →", "key", None))
-
-    for label, kind, target in strategies:
-        try:
-            if kind == "click":
-                await page.mouse.move(target["x"], target["y"], steps=4)
-                await page.mouse.down()
-                await page.wait_for_timeout(60)
-                await page.mouse.up()
-            elif kind == "drag":
-                x0, x1 = vw * 0.78, vw * 0.22
-                await page.mouse.move(x0, row_y)
-                await page.mouse.down()
-                await page.mouse.move(x1, row_y, steps=18)
-                await page.mouse.up()
-            else:
-                await page.keyboard.press("ArrowRight")
-        except Exception as e:
-            logging.debug(f"[CSGOPositive] {label}: ошибка {e}")
-            continue
-
-        if await _positive_wait_change(page, before_sig):
-            return label
-        logging.debug(f"[CSGOPositive] {label}: слайд не сменился")
-    return None
-
-
-async def reset_positive_slider(page, ctrl):
-    """Возвращает слайдер на 1-ю страницу (после прошлого цикла он стоит на последней)."""
-    async def sig_now():
-        b = await page.evaluate(JS_EXTRACT_POSITIVE)
-        return tuple(sorted(f"{m['team1']}|{m['team2']}" for m in b))
-
-    async def click(t):
-        await page.mouse.move(t["x"], t["y"], steps=4)
-        await page.mouse.down()
-        await page.wait_for_timeout(60)
-        await page.mouse.up()
-
-    if not ctrl or not ctrl.get("hdr"):
-        return
-    start = await sig_now()
-    steps = 0
-    # 1) быстрый путь: клик по первой точке пагинации
-    dots = ctrl.get("dots") or []
-    if len(dots) >= 2:
-        await click(dots[0])
-        await _positive_wait_change(page, start, timeout_ms=1500)
-        steps += 1
-    # 2) докрутка кнопкой '<' пока слайд меняется
-    for _ in range(20):
-        c = await page.evaluate(JS_POSITIVE_CONTROLS)
-        prev = c.get("prev") if c else None
-        if not prev or prev["disabled"]:
-            break
-        before = await sig_now()
-        await click(prev)
-        steps += 1
-        if not await _positive_wait_change(page, before, timeout_ms=1500):
-            break
-    logging.info(f"[CSGOPositive] слайдер возвращён на 1-ю страницу (действий: {steps})")
-
-
-async def scrape_positive_page_full(page, name, url, max_slides=15):
-    found = {}
-
-    # Фоновая вкладка в headed-Chromium замораживает анимации и таймеры слайдера
-    try:
-        await page.bring_to_front()
-    except Exception:
-        pass
-
-    # 1. Вверх, затем плавно вниз — чтобы прогрузились LIVE и UPCOMING (lazy-load)
-    await page.mouse.move(700, 500)
-    await page.mouse.wheel(0, -100000)
-    await page.wait_for_timeout(700)
-    for _ in range(4):
-        await page.mouse.wheel(0, 400)
-        await page.wait_for_timeout(450)
-        await _positive_extract(page, url, found)
-    live_count = len(found)
-
-    # 2. Центрируем секцию UPCOMING MATCHES
-    await page.evaluate(r"""() => {
-        const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n;
-        while ((n = w.nextNode())) {
-            if (/upcoming\s+matches/i.test((n.nodeValue || '').replace(/\u00a0/g, ' ')) && n.parentElement) {
-                n.parentElement.scrollIntoView({ behavior: 'instant', block: 'start' });
-                window.scrollBy(0, -120);
-                break;
-            }
-        }
-    }""")
-    await page.wait_for_timeout(900)
-
-    ctrl = await page.evaluate(JS_POSITIVE_CONTROLS)
-    if ctrl and ctrl.get("hdr"):
-        n = ctrl.get("next")
-        logging.info(
-            f"[CSGOPositive] слайдер: стрелка={'да (' + n['how'] + ', disabled=' + str(n['disabled']) + ')' if n else 'НЕТ'}, "
-            f"точек пагинации={len(ctrl.get('dots') or [])}")
-        if n:
-            logging.debug(f"[CSGOPositive] HTML стрелки: {n['html']}")
-
-    # 2.5. Возвращаемся на первую страницу слайдера
-    await reset_positive_slider(page, ctrl)
-    ctrl = None
-
-    # 3. Листаем слайдер
-    seen_sigs = set()
-    for slide in range(max_slides):
-        batch, new_cnt = await _positive_extract(page, url, found)
-        sig = tuple(sorted(f"{m['team1']}|{m['team2']}" for m in batch))
-        logging.info(f"[CSGOPositive] слайд {slide + 1}: в кадре {len(batch)}, новых {new_cnt}, всего {len(found)}")
-
-        if sig in seen_sigs:
-            logging.info("[CSGOPositive] слайд повторился — это конец (зациклилось).")
-            break
-        seen_sigs.add(sig)
-
-        how = await click_next_positive_slide(page, slide, sig, ctrl if slide == 0 else None)
-        if not how:
-            logging.info(f"[CSGOPositive] дальше листать нельзя (слайд {slide + 1} последний).")
-            break
-        logging.debug(f"[CSGOPositive] листание сработало: {how}")
-        ctrl = None  # перечитаем координаты на следующем шаге
-
-    logging.debug(f"[CSGOPositive] {name}: live/верх {live_count}, итого {len(found)}")
-    return list(found.values())
-
-
-# ==========================================
-# 7. ОБЩИЕ ФУНКЦИИ ДЛЯ ОТКРЫТИЯ И СБОРА
-# ==========================================
-async def open_bookie_pages(context, urls_dict, source_name):
-    pages = {}
-    if source_name == "Winline":
-        fn = scrape_winline_page_full
-    elif source_name == "1win":
-        fn = scrape_1win_page_full
-    else:
-        fn = scrape_positive_page_full
-
-    for name, url in urls_dict.items():
-        if not url or "https://" not in url:
-            continue
-        pg = await context.new_page()
-        try:
-            await pg.goto(url, timeout=60000, wait_until="domcontentloaded")
-            await pg.wait_for_timeout(8000)
-            await pg.keyboard.press("Escape")
-            await pg.wait_for_timeout(500)
-        except Exception as e:
-            logging.warning(f"[{name}] не открылась: {e}")
-
-        pages[name] = {"page": pg, "url": url, "source": source_name, "fn": fn}
-    return pages
-
-
-async def scrape_single_tab(name, data):
-    t0 = time.time()
-    try:
-        res = await data["fn"](data["page"], name, data["url"])
-        logging.info(f"[{data['source']}] {name}: {len(res)} матчей за {time.time() - t0:.1f}с")
-        return res
-    except Exception as e:
-        logging.warning(f"[{data['source']}] {name}: ошибка ({e}), перезагружаю")
-        try:
-            await data["page"].reload(wait_until="domcontentloaded")
-            await data["page"].wait_for_timeout(8000)
-            await data["page"].keyboard.press("Escape")
-        except Exception:
-            pass
-        return []
-
-
-async def scrape_all_bookies(pages):
-    tasks = [scrape_single_tab(name, data) for name, data in pages.items()]
-    results = await asyncio.gather(*tasks)
-    return [match for tab_matches in results for match in tab_matches]
-
-
-# ==========================================
-# 8. ОСНОВНОЙ ЦИКЛ (ASYNC)
-# ==========================================
-async def run_auto_scraper():
-    threading.Thread(target=tg_bot_thread, daemon=True).start()
-    logging.info("--- ЗАПУСК СКРИПТА (WINLINE + 1WIN + CSGOPOSITIVE) ---")
-
-    try:
-        async with async_playwright() as p:
-            launch_kwargs = {
-                "headless": CONFIG["headless"],
-                "args": [
-                    "--disable-background-timer-throttling",
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding"
-                ]
-            }
-            if CONFIG["pw_proxy"]:
-                launch_kwargs["proxy"] = CONFIG["pw_proxy"]
-
-            browser = await p.chromium.launch(**launch_kwargs)
-            context = await browser.new_context(
-                user_agent=HEADERS["User-Agent"],
-                viewport={"width": 1440, "height": 900}
-            )
-
-            logging.info("Открываю все вкладки (Winline, 1win, CSGOPositive)...")
-            win_pages = await open_bookie_pages(context, WINLINE_URLS, "Winline")
-            onewin_pages = await open_bookie_pages(context, ONEWIN_URLS, "1win")
-            pos_pages = await open_bookie_pages(context, POSITIVE_URLS, "CSGOPositive")
-
-            all_pages = {**win_pages, **onewin_pages, **pos_pages}
-
-            cycle = 0
-
-            while True:
-                if BOT_STATE["paused"]:
-                    await asyncio.sleep(5)
-                    continue
-
-                cycle += 1
-                t_cycle = time.time()
-                logging.info(f"═══ ЦИКЛ #{cycle} ═══════════════════════")
-
-                poly_events = get_all_poly_events()
-                raw_bookie_matches = await scrape_all_bookies(all_pages)
-
-                if not raw_bookie_matches:
-                    logging.warning("Ни одна БК не вернула матчи в этом цикле. Пауза 15с...")
-                    await asyncio.sleep(15)
-                    continue
-
-                # Дедупликация внутри каждой БК с приоритетом Live
-                dedup_bookies = {}
-                for bm in raw_bookie_matches:
-                    t1 = re.sub(r'\(.*?\)|\.\.\.', '', bm['team1']).strip()
-                    t2 = re.sub(r'\(.*?\)|\.\.\.', '', bm['team2']).strip()
-                    if bm['odd1'] <= 1.0 or bm['odd2'] <= 1.0:
-                        continue
-
-                    margin = (1.0 / bm['odd1']) + (1.0 / bm['odd2'])
-                    if margin > 1.20 or margin < 0.98:
-                        logging.debug(f"[{bm['bookie']}] Пропуск (маржа {margin:.2f}): {t1} vs {t2}")
-                        continue
-
-                    key = f"{bm['bookie']}|{t1}|{t2}"
-                    prev_live = dedup_bookies.get(key, {}).get('is_live', False)
-                    is_live = bm.get('is_live', False) or prev_live
-
-                    dedup_bookies[key] = {
-                        'bookie': bm['bookie'], 'team1': t1, 'team2': t2,
-                        'odd1': bm['odd1'], 'odd2': bm['odd2'], 'url': bm['url'],
-                        'is_live': is_live
-                    }
-
-                valid_matches = list(dedup_bookies.values())
-
-                pairs = unmatched = arbs = 0
-                processed_keys = set()
-                orderbook_cache = {}
-
-                for bm in valid_matches:
-                    bk = bm['bookie']
-                    best_poly = None
-                    highest_score = 0
-                    is_swapped = False
-
-                    b1, b2 = norm(bm['team1']), norm(bm['team2'])
-                    m1_bk, m2_bk = get_markers(bm['team1']), get_markers(bm['team2'])
-
-                    for poly in poly_events:
-                        p1, p2 = norm(poly['team1']), norm(poly['team2'])
-                        m1_poly, m2_poly = get_markers(poly['team1']), get_markers(poly['team2'])
-                        direct_ok = m1_bk == m1_poly and m2_bk == m2_poly
-                        swapped_ok = m1_bk == m2_poly and m2_bk == m1_poly
-
-                        score_direct = min(fuzz.token_set_ratio(b1, p1),
-                                           fuzz.token_set_ratio(b2, p2)) if direct_ok else 0
-                        score_swapped = min(fuzz.token_set_ratio(b1, p2),
-                                            fuzz.token_set_ratio(b2, p1)) if swapped_ok else 0
-                        max_score = max(score_direct, score_swapped)
-
-                        if max_score > highest_score:
-                            highest_score = max_score
-                            best_poly = poly
-                            is_swapped = (score_swapped > score_direct)
-
-                    title = f"[{bk}] {bm['team1']} vs {bm['team2']}"
-
-                    if not (best_poly and highest_score >= CONFIG["match_threshold"]):
-                        unmatched += 1
-                        continue
-
-                    pairs += 1
-                    target_stake = CONFIG["bankroll"] / 2
-                    p_tok1 = best_poly['tokens'][1] if is_swapped else best_poly['tokens'][0]
-                    p_tok2 = best_poly['tokens'][0] if is_swapped else best_poly['tokens'][1]
-
-                    if p_tok1 not in orderbook_cache:
-                        orderbook_cache[p_tok1] = get_avg_execution_price(p_tok1, target_stake)
-                    if p_tok2 not in orderbook_cache:
-                        orderbook_cache[p_tok2] = get_avg_execution_price(p_tok2, target_stake)
-
-                    price1, price2 = orderbook_cache[p_tok1], orderbook_cache[p_tok2]
-
-                    if price1 <= 0 or price2 <= 0:
-                        logging.info(f"[Пара] {title} | пустой стакан Poly, пропуск")
-                        continue
-
-                    p_odd1 = poly_effective_odd(price1, best_poly["fees"])
-                    p_odd2 = poly_effective_odd(price2, best_poly["fees"])
-
-                    bo_format = "Неизвестно"
-                    mo = re.search(r'BO\d', best_poly.get("title", ""))
-                    if mo:
-                        bo_format = mo.group(0)
-
-                    key1 = f"{bk}_{norm(bm['team1'])}_{norm(bm['team2'])}_dir1"
-                    key2 = f"{bk}_{norm(bm['team1'])}_{norm(bm['team2'])}_dir2"
-                    processed_keys.update((key1, key2))
-
-                    results = [r for r in (
-                        check_arb(p_odd1, bm['odd2'], key1,
-                                  f"Poly [{bm['team1']}] + {bk} [{bm['team2']}]",
-                                  best_poly['url'], bm['url'], bk, bo_format,
-                                  gross_poly_price=price1, is_live=bm['is_live']),
-                        check_arb(p_odd2, bm['odd1'], key2,
-                                  f"Poly [{bm['team2']}] + {bk} [{bm['team1']}]",
-                                  best_poly['url'], bm['url'], bk, bo_format,
-                                  gross_poly_price=price2, is_live=bm['is_live']),
-                    ) if r]
-
-                    if results:
-                        best = min(results, key=lambda r: r["margin"])
-                        if best["status"] == "🔥 ВИЛКА":
-                            arbs += 1
-                        logging.info(
-                            f"[Пара] {best['mode']} {title} ({highest_score:.0f}%) | "
-                            f"Poly {p_odd1:.2f}/{p_odd2:.2f} | {bk} {bm['odd1']:.2f}/{bm['odd2']:.2f} | "
-                            f"маржа {best['margin']:.3f} ({best['roi']:+.1f}%) {best['status']}"
-                        )
-
-                for k in list(ACTIVE_ARBS.keys()):
-                    if k not in processed_keys:
-                        del ACTIVE_ARBS[k]
-
-                logging.info(
-                    f"[Итог] цикл #{cycle}: матчей БК {len(valid_matches)} | пар {pairs} | вилок {arbs} | {time.time() - t_cycle:.0f}с"
-                )
-
-                await asyncio.sleep(15)
-
-    except KeyboardInterrupt:
-        logging.info("Остановлено пользователем.")
-    except Exception as e:
-        logging.error(f"Критическая ошибка: {e}")
-        send_tg_alert(f"⚠️ <b>КРИТИЧЕСКАЯ ОШИБКА:</b>\n{e}")
-
-
-if __name__ == "__main__":
-    asyncio.run(run_auto_scraper())
+
+    if (idx >= 0) {
+      var old = hist[idx];
+      data.id = old.id; data.ts = old.ts; data.result = old.result || null;
+      hist[idx] = data;
+    } else {
+      data.id = 'h' + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36);
+      data.ts = Date.now(); data.result = null;
+      hist.unshift(data);
+      editId = data.id;
+    }
+    var ok = saveHist();
+    updateTabCount();
+    refreshSaveBtn(ok ? 'Сохранено ✓' : 'Не удалось сохранить');
+    haptic(ok ? 'success' : 'error');
+  }
+
+  function refreshSaveBtn(flash) {
+    var b = $('bSave');
+    var base = editId && findRec(editId) >= 0 ? 'Обновить запись' : 'Сохранить в историю';
+    b.textContent = flash || base;
+    if (flash) setTimeout(function () { refreshSaveBtn(); }, 1400);
+  }
+
+  function resetBetsForm() {
+    bets = defaultBets();
+    bf.nameA.value = ''; bf.nameB.value = ''; bf.eqA.value = ''; bf.eqB.value = '';
+    editId = null;
+    renderRows(); refreshNames(); refreshSaveBtn(); onBetsChange();
+  }
+
+  // запись старого формата (одна ставка на Poly + одна на букмекере) → список ставок
+  function migrateOld(r) {
+    var f = r.f || {};
+    var pp = toFrac(num(f.pPrice));
+    var rows = [
+      { side: 'a', odds: (pp > 0 && pp < 1) ? String(Math.round(1e6 / pp) / 1e6) : '',
+        amt: f.pStake || '', cur: 'usd', poly: true, pt: true },
+      { side: 'b', odds: f.wOdd || '', amt: f.wStake || '', cur: r.cur === 'usd' ? 'usd' : 'rub', poly: false, pt: true }
+    ];
+    bets = rows.map(cleanBet);
+    bf.rate.value = f.rate || '';
+    bf.fee.value = typeof f.pFee === 'string' ? f.pFee : '5';
+    var t = String(r.title || '').split(/\s+vs\.?\s+/i);
+    bf.nameA.value = t.length === 2 ? t[0].trim() : '';
+    bf.nameB.value = t.length === 2 ? t[1].trim() : '';
+  }
+
+  function openRecord(r) {
+    if (r.bets) {
+      bets = r.bets.map(cleanBet).filter(Boolean);
+      bf.rate.value = r.rate || '';
+      bf.fee.value = (r.fee === undefined || r.fee === null) ? '5' : String(r.fee);
+      bf.nameA.value = (r.names && r.names.a) || '';
+      bf.nameB.value = (r.names && r.names.b) || '';
+    } else {
+      migrateOld(r);
+    }
+    if (!bets.length) bets = defaultBets();
+    bf.eqA.value = ''; bf.eqB.value = '';
+    editId = r.id;
+    renderRows(); refreshNames();
+    view = 'bets'; applyView();
+    refreshSaveBtn();
+    onBetsChange();
+    try { window.scrollTo(0, 0); } catch (e) {}
+  }
+
+  $('histList').addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-act]');
+    var item = e.target.closest('.hitem');
+    if (!b || !item) return;
+    var idx = findRec(item.getAttribute('data-id'));
+    if (idx < 0) return;
+    var r = hist[idx], act = b.getAttribute('data-act');
+
+    if (act === 'a' || act === 'b') {
+      r.result = (r.result === act) ? null : act;
+      saveHist(); renderHist(); haptic('success');
+    } else if (act === 'open') {
+      openRecord(r);
+    } else if (act === 'del') {
+      askConfirm('Удалить запись «' + recTitle(r) + '»?', function () {
+        hist.splice(findRec(r.id), 1);
+        if (editId === r.id) { editId = null; refreshSaveBtn(); }
+        saveHist(); renderHist();
+      });
+    }
+  });
+
+  $('hClear').addEventListener('click', function () {
+    askConfirm('Удалить всю историю (' + hist.length + ' записей)?', function () {
+      hist = []; editId = null; saveHist(); renderHist(); refreshSaveBtn();
+    });
+  });
+
+  function copyText(text, btn) {
+    var done = function () {
+      var old = btn.textContent;
+      btn.textContent = 'Скопировано ✓';
+      haptic('success');
+      setTimeout(function () { btn.textContent = old; }, 1400);
+    };
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else { fallback(); }
+  }
+
+  $('hCopy').addEventListener('click', function () {
+    var lines = hist.map(function (r) {
+      var v = realized(r);
+      return fmtDate(r.ts) + ' | ' + recTitle(r) + ' | ' + recMeta(r) + ' | ' +
+        (v === null ? 'ждёт: ' + sgn(Math.min(r.p1, r.p2)) + '…' + sgn(Math.max(r.p1, r.p2))
+                    : 'итог ' + sideName(r, r.result) + ': ' + sgn(v));
+    });
+    copyText(lines.join('\n'), $('hCopy'));
+  });
+
+  $('bSave').addEventListener('click', saveToHistory);
+  $('bReset').addEventListener('click', resetBetsForm);
+
+  /* ---------- вкладки ---------- */
+  function applyView() {
+    setSeg('segView', view);
+    $('viewCalc').hidden = view !== 'calc';
+    $('viewBets').hidden = view !== 'bets';
+    $('viewHist').hidden = view !== 'hist';
+    if (view === 'bets' && !bf.rate.value && el.rate.value) bf.rate.value = el.rate.value;
+    if (view === 'calc' && !el.rate.value && bf.rate.value) el.rate.value = bf.rate.value;
+  }
+
+  /* ---------- события ---------- */
+  bindSeg('segView', function (v) {
+    view = v; applyView(); saveBets();
+    if (v === 'bets') renderBets();
+    if (v === 'hist') renderHist();
+    if (v === 'calc') render();
+  });
+  bindSeg('segPType', function (v) {
+    if (v === state.pType) return;
+    var pv = num(el.pIn.value);
+    if (pv > 0) {
+      if (v === 'odds' && pv < 100) el.pIn.value = String(Math.round(10000 / pv) / 100);
+      else if (v === 'cents' && pv > 1) el.pIn.value = String(Math.round(10000 / pv) / 100);
+    }
+    state.pType = v; applyPType(); onChange();
+  });
+  bindSeg('segMode', function (v) { state.mode = v; applyMode(); onChange(); });
+  bindSeg('segBCur', function (v) { state.bCur = v; applyBCur(); onChange(); });
+
+  ['pIn', 'fee', 'wIn', 'amt', 'rate'].forEach(function (id) { el[id].addEventListener('input', onChange); });
+  el.feeOn.addEventListener('change', function () { el.feeBox.hidden = !el.feeOn.checked; onChange(); });
+
+  el.copy.addEventListener('click', function () { if (lastText) copyText(lastText, el.copy); });
+
+  /* ---------- параметры из ссылки: ?p=54&w=2.27&b=100&fee=5&mode=bank&cur=usd ---------- */
+  function fromUrl() {
+    var q = new URLSearchParams(location.search);
+    var startParam = '';
+    try { startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || ''; } catch (e) {}
+    if (!q.has('p') && startParam) { q = new URLSearchParams(startParam.replace(/_/g, '&').replace(/-/g, '=')); }
+
+    if (q.has('p')) {
+      var p = num(q.get('p'));
+      if (p > 0) {
+        if (p <= 1) p = p * 100;
+        state.pType = 'cents';
+        el.pIn.value = String(Math.round(p * 100) / 100);
+        view = 'calc';
+      }
+    }
+    if (q.has('w')) el.wIn.value = q.get('w');
+    if (q.has('b')) { el.amt.value = q.get('b'); state.mode = 'bank'; }
+    if (q.has('fee')) { el.fee.value = q.get('fee'); el.feeOn.checked = num(q.get('fee')) > 0; }
+    if (q.has('rate')) el.rate.value = q.get('rate');
+    if (q.get('cur') === 'usd' || q.get('cur') === 'rub') state.bCur = q.get('cur');
+    if (q.get('mode') === 'a' || q.get('mode') === 'b') state.mode = q.get('mode');
+  }
+
+  /* =====================================================
+     КЛАВИАТУРА: тап в любое место вне поля закрывает её
+     ===================================================== */
+  document.addEventListener('pointerdown', function (e) {
+    var a = document.activeElement;
+    if (a && a.tagName === 'INPUT' && a.type === 'text' && !e.target.closest('.inp')) a.blur();
+  }, true);
+  document.addEventListener('keydown', function (e) {
+    var a = document.activeElement;
+    if (e.key === 'Enter' && a && a.tagName === 'INPUT') a.blur();
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('input[type="text"]'), function (i) {
+    i.setAttribute('enterkeyhint', 'done');
+  });
+
+  /* ---------- старт ---------- */
+  load();
+  loadBets();
+  loadHist();
+  fromUrl();
+  applyPType(); applyBCur(); applyMode(); applyView();
+  el.feeBox.hidden = !el.feeOn.checked;
+  renderRows();
+  refreshSaveBtn();
+  updateTabCount();
+  render();
+  renderBets();
+  if (view === 'hist') renderHist();
+})();
+</script>
+</body>
+</html>

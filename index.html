@@ -238,7 +238,7 @@
     </section>
 
     <button class="btn" id="copy" disabled>Скопировать расчёт</button>
-    <p class="note">Комиссия Polymarket берётся с тейкера и списывается акциями при покупке: эффективный коэффициент = (1/p) × (1 − ставка × (1 − p)). Мейкер-ордера (лимитные) комиссию не платят. Проверяй ставку на реальном рынке перед сделкой.</p>
+    <p class="note">Комиссия Polymarket берётся с тейкера и добавляется СВЕРХУ к сумме ордера: комиссия = акции × ставка × p × (1 − p), поэтому в поле ордера вводи крупную цифру «Ставка Poly», а итог спишется с учётом комиссии. Эффективный коэффициент = 1 / (p × (1 + ставка × (1 − p))). Мейкер-ордера (лимитные) комиссию не платят. Проверяй ставку на реальном рынке перед сделкой.</p>
   </div>
 
   <!-- ===================== МОИ СТАВКИ ===================== -->
@@ -273,7 +273,7 @@
       <div id="betsList"></div>
       <button class="btn secondary" id="bAdd" type="button">+ Добавить ставку</button>
       <button class="btn" id="bGo" type="button">Посчитать профит</button>
-      <div class="hintline">Кэф на Polymarket = 1 / цена акции (цена 54¢ → 1.852). Отметка «комиссия Poly» вычтет комиссию из выплаты.</div>
+      <div class="hintline">Кэф на Polymarket = 1 / цена акции (цена 54¢ → 1.852). Для ставки на Poly вводи сумму ордера («Стоимость») и отметь «Poly»: комиссия добавится сверху к затратам, выплата = сумма × кэф.</div>
     </section>
 
     <section class="card" id="bResCard">
@@ -365,22 +365,17 @@
   var lastText = '';
 
   /* ---------- утилиты ---------- */
-  // ИСПРАВЛЕНО (Баг 1): Number.isFinite вместо isNaN, корректный trim
   function num(s) {
     if (s === null || s === undefined) return NaN;
-    var v = parseFloat(String(s).trim().replace(',', '.').replace(/\s+/g, ''));
-    return Number.isFinite(v) ? v : NaN;
+    var v = parseFloat(String(s).replace(',', '.').replace(/\s/g, ''));
+    return isNaN(v) ? NaN : v;
   }
   function fmt(v, d) { return v.toLocaleString('ru-RU', { minimumFractionDigits: d, maximumFractionDigits: d }); }
   function usd(v) { return '$' + fmt(v, 2); }
   function rub(v) { return fmt(v, 0) + ' ₽'; }
-  
-  // ИСПРАВЛЕНО (Баг 2): Борьба с -0.00
-  function cleanZero(v) { return Math.abs(v) < 1e-6 ? 0 : v; }
-  function sgn(v) { v = cleanZero(v); return (v >= 0 ? '+' : '−') + usd(Math.abs(v)); }
-  function sgnRub(v) { v = cleanZero(v); return (v >= 0 ? '+' : '−') + fmt(Math.abs(v), 0) + ' ₽'; }
-  function cls(v) { return cleanZero(v) >= 0 ? 'pos' : 'neg'; }
-  
+  function sgn(v) { return (v >= 0 ? '+' : '−') + usd(Math.abs(v)); }
+  function sgnRub(v) { return (v >= 0 ? '+' : '−') + fmt(Math.abs(v), 0) + ' ₽'; }
+  function cls(v) { return v >= 0 ? 'pos' : 'neg'; }
   function toFrac(p) { return p > 1 ? p / 100 : p; }
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -443,7 +438,7 @@
   function applyMode() {
     setSeg('segMode', state.mode);
     el.amtLabel.textContent = state.mode === 'bank' ? 'Банк (на обе ноги)'
-      : state.mode === 'a' ? 'Ставка на Polymarket' : 'Ставка на букмекере';
+      : state.mode === 'a' ? 'Сумма ордера на Polymarket' : 'Ставка на букмекере';
     el.amtUnit.textContent = state.mode === 'b' ? curSym() : '$';
     el.amtHint.textContent = state.mode === 'b'
       ? 'Ставка на букмекере вводится в ' + (state.bCur === 'rub' ? 'рублях, нужен курс.' : 'долларах.')
@@ -470,7 +465,7 @@
       var f = num(el.fee.value);
       feeRate = (f >= 0 && f < 50) ? f / 100 : 0;
     }
-    var oA = gross * (1 - feeRate * (1 - price));
+    var oA = gross / (1 + feeRate * (1 - price));   // 1 акция стоит p·(1+ставка·(1−p)), выплата $1
     var oB = num(el.wIn.value);
     if (!(oB > 1) || !(oA > 1)) return { partial: true, price: price, gross: gross, oA: oA, feeRate: feeRate };
 
@@ -489,12 +484,14 @@
 
     var sA, sB, R;
     if (state.mode === 'bank') { R = amtUsd / margin; sA = R / oA; sB = R / oB; }
-    else if (state.mode === 'a') { sA = amtUsd; R = sA * oA; sB = R / oB; }
+    else if (state.mode === 'a') { sA = amtUsd * (1 + feeRate * (1 - price)); R = sA * oA; sB = R / oB; }   // введена сумма ОРДЕРА, комиссия сверху
     else { sB = amtUsd; R = sB * oB; sA = R / oA; }
 
     out.sA = sA; out.sB = sB; out.R = R; out.S = sA + sB; out.profit = R - out.S;
-    out.sharesBuy = sA / price;
-    out.feeUsd = sA * feeRate * (1 - price);
+    // sA — всего с комиссией; в поле ордера на Polymarket вводится меньшая сумма, комиссия добавляется сверху
+    out.order = sA / (1 + feeRate * (1 - price));
+    out.feeUsd = sA - out.order;
+    out.sharesBuy = out.order / price;
     return out;
   }
 
@@ -541,8 +538,9 @@
 
     $('profit').innerHTML = (r.profit >= 0 ? 'Гарантированный профит ' : 'Гарантированный убыток ') +
       '<b>' + sgn(r.profit) + '</b>';
-    $('aStake').textContent = usd(r.sA);
-    $('aMeta').textContent = 'Купить ≈ ' + fmt(r.sharesBuy, 2) + ' акций по ' + fmt(r.price * 100, 1) + '¢';
+    $('aStake').textContent = usd(r.order);
+    $('aMeta').textContent = (r.feeRate ? '+ комиссия ' + usd(r.feeUsd) + ' = ' + usd(r.sA) + ' всего · ' : '') +
+      '≈ ' + fmt(r.sharesBuy, 2) + ' акций по ' + fmt(r.price * 100, 1) + '¢';
 
     var bText;
     if (state.bCur === 'rub' && r.rate > 0) {
@@ -561,7 +559,7 @@
 
     lastText =
       'Вилка: ' + (good ? '+' : '') + fmt(r.roi, 2) + '% | профит ' + sgn(r.profit) + '\n' +
-      'Poly: ' + usd(r.sA) + ' @ ' + fmt(r.price * 100, 1) + '¢ (кэф ' + fmt(r.oA, 3) + (r.feeRate ? ' после комиссии' : '') + ')\n' +
+      'Poly: ввести в ордер ' + usd(r.order) + (r.feeRate ? ' (+комиссия ' + usd(r.feeUsd) + ' = ' + usd(r.sA) + ' всего)' : '') + ' @ ' + fmt(r.price * 100, 1) + '¢ (кэф ' + fmt(r.oA, 3) + (r.feeRate ? ' после комиссии' : '') + ')\n' +
       'Букмекер: ' + bText + ' @ ' + fmt(r.oB, 2) + '\n' +
       'Банк: ' + usd(r.S) + ' → вернётся ' + usd(r.R);
     el.copy.disabled = false;
@@ -579,8 +577,8 @@
   var listEl = $('betsList');
   var bets = [];
   var seq = 0;
-  var lastBets = null;
-  var editId = null;
+  var lastBets = null;     // последний валидный расчёт (для сохранения в историю)
+  var editId = null;       // id записи истории, которую правим
 
   function nameOf(s) {
     var v = (s === 'a' ? bf.nameA : bf.nameB).value.trim();
@@ -604,9 +602,8 @@
 
   function saveBets() {
     try {
-      // ИСПРАВЛЕНО (Баг 3): Сохраняем editId
       localStorage.setItem(BKEY, JSON.stringify({
-        view: view, editId: editId, rate: bf.rate.value, fee: bf.fee.value, nameA: bf.nameA.value, nameB: bf.nameB.value,
+        view: view, rate: bf.rate.value, fee: bf.fee.value, nameA: bf.nameA.value, nameB: bf.nameB.value,
         eqA: bf.eqA.value, eqB: bf.eqB.value, bets: bets
       }));
     } catch (e) {}
@@ -616,8 +613,6 @@
       var o = JSON.parse(localStorage.getItem(BKEY) || 'null');
       if (o && typeof o === 'object') {
         if (o.view === 'calc' || o.view === 'bets' || o.view === 'hist') view = o.view;
-        // ИСПРАВЛЕНО (Баг 3): Загружаем editId
-        if (typeof o.editId === 'string') editId = o.editId;
         ['rate', 'fee', 'nameA', 'nameB', 'eqA', 'eqB'].forEach(function (k) {
           if (typeof o[k] === 'string') bf[k].value = o[k];
         });
@@ -643,7 +638,7 @@
         '<button type="button" class="xbtn" aria-label="Удалить ставку">×</button>' +
       '</div>' +
       '<div class="rowmeta">' +
-        '<label class="polychk"><input type="checkbox" class="f-poly"' + (b.poly ? ' checked' : '') + '> комиссия Poly</label>' +
+        '<label class="polychk"><input type="checkbox" class="f-poly"' + (b.poly ? ' checked' : '') + '> Poly (+комиссия сверху)</label>' +
         '<span class="rpay"></span>' +
       '</div></div>';
   }
@@ -671,13 +666,16 @@
           c.needRate = true; c.skipped++; info.text = 'нужен курс';
         } else {
           var u = b.cur === 'rub' ? a / rate : a;
-          var net = b.poly ? o - fr * (o - 1) : o;
-          var pay = u * net;
-          info = { ok: true, usd: u, pay: pay,
-                   text: 'выплата ' + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') };
-          c.T += u;
-          if (b.side === 'a') { c.PA += pay; c.SA += u; c.nA++; }
-          else { c.PB += pay; c.SB += u; c.nB++; }
+          // Poly: u — сумма ордера («Стоимость»), комиссия платится сверху: u·ставка·(1−p), p = 1/кэф
+          var fee = b.poly ? u * fr * (1 - 1 / o) : 0;
+          var cost = u + fee;
+          var pay = u * o;
+          info = { ok: true, usd: cost, pay: pay,
+                   text: 'выплата ' + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') +
+                         (fee > 0 ? ' · комиссия ' + usd(fee) : '') };
+          c.T += cost;
+          if (b.side === 'a') { c.PA += pay; c.SA += cost; c.nA++; }
+          else { c.PB += pay; c.SB += cost; c.nB++; }
         }
       }
       c.rows.push(info);
@@ -734,6 +732,7 @@
     $('bTotal').textContent = usd(c.T) + (hasRate ? ' (' + rub(c.T * rate) + ')' : '');
     $('bBest').textContent = sgn(mx);
 
+    // выравнивание: докупаем на сторону с меньшим профитом
     var eq = $('bEq');
     var diff = p1 - p2;
     if (Math.abs(diff) < 0.01) {
@@ -756,12 +755,12 @@
 
     lastBets = { p1: p1, p2: p2, total: c.T, kind: kind, kindText: kindText,
                  sa: c.SA, sb: c.SB, na: c.nA, nb: c.nB };
-    // ИСПРАВЛЕНО (Баг 4): Блокируем сохранение, если есть пропущенные ставки
-    $('bSave').disabled = c.skipped > 0;
+    $('bSave').disabled = false;
   }
 
   function onBetsChange() { saveBets(); renderBets(); }
 
+  /* ---------- события списка ставок ---------- */
   listEl.addEventListener('input', function (e) {
     var row = e.target.closest('.bet');
     if (!row) return;
@@ -794,10 +793,6 @@
     var row = x.closest('.bet');
     var id = row && row.getAttribute('data-id');
     bets = bets.filter(function (b) { return b.id !== id; });
-    // ИСПРАВЛЕНО (Баг 7): Если удалили все ставки, оставляем одну пустую
-    if (bets.length === 0) {
-      bets.push(newBet('a', 'usd'));
-    }
     renderRows(); refreshNames(); onBetsChange();
   });
 
@@ -962,20 +957,11 @@
     haptic(ok ? 'success' : 'error');
   }
 
-  // ИСПРАВЛЕНО (Баг 6): Защита от гонки таймеров
   function refreshSaveBtn(flash) {
     var b = $('bSave');
-    if (!b.dataset.orig) b.dataset.orig = b.textContent;
     var base = editId && findRec(editId) >= 0 ? 'Обновить запись' : 'Сохранить в историю';
-    b.dataset.orig = base; // Обновляем базовый текст, если поменялось состояние
-    
-    if (flash) {
-      b.textContent = flash;
-      clearTimeout(b._tm);
-      b._tm = setTimeout(function () { b.textContent = base; }, 1400);
-    } else {
-      b.textContent = base;
-    }
+    b.textContent = flash || base;
+    if (flash) setTimeout(function () { refreshSaveBtn(); }, 1400);
   }
 
   function resetBetsForm() {
@@ -985,6 +971,7 @@
     renderRows(); refreshNames(); refreshSaveBtn(); onBetsChange();
   }
 
+  // запись старого формата (одна ставка на Poly + одна на букмекере) → список ставок
   function migrateOld(r) {
     var f = r.f || {};
     var pp = toFrac(num(f.pPrice));
@@ -1049,14 +1036,12 @@
     });
   });
 
-  // ИСПРАВЛЕНО (Баг 6): Защита от гонки таймеров в кнопке копирования
   function copyText(text, btn) {
-    if (!btn.dataset.orig) btn.dataset.orig = btn.textContent;
     var done = function () {
+      var old = btn.textContent;
       btn.textContent = 'Скопировано ✓';
       haptic('success');
-      clearTimeout(btn._tm);
-      btn._tm = setTimeout(function () { btn.textContent = btn.dataset.orig; }, 1400);
+      setTimeout(function () { btn.textContent = old; }, 1400);
     };
     function fallback() {
       var ta = document.createElement('textarea');
@@ -1100,23 +1085,15 @@
     if (v === 'hist') renderHist();
     if (v === 'calc') render();
   });
-
-  // ИСПРАВЛЕНО (Баг 8): Точность при переключении pv === 100 или pv <= 1
   bindSeg('segPType', function (v) {
     if (v === state.pType) return;
     var pv = num(el.pIn.value);
     if (pv > 0) {
-      if (v === 'odds') {
-        if (pv >= 100) pv = 99.99;
-        el.pIn.value = String(Math.round((100 / pv) * 10000) / 10000);
-      } else if (v === 'cents') {
-        if (pv <= 1) pv = 1.01;
-        el.pIn.value = String(Math.round((100 / pv) * 100) / 100);
-      }
+      if (v === 'odds' && pv < 100) el.pIn.value = String(Math.round(10000 / pv) / 100);
+      else if (v === 'cents' && pv > 1) el.pIn.value = String(Math.round(10000 / pv) / 100);
     }
     state.pType = v; applyPType(); onChange();
   });
-
   bindSeg('segMode', function (v) { state.mode = v; applyMode(); onChange(); });
   bindSeg('segBCur', function (v) { state.bCur = v; applyBCur(); onChange(); });
 
@@ -1125,14 +1102,12 @@
 
   el.copy.addEventListener('click', function () { if (lastText) copyText(lastText, el.copy); });
 
-  // ИСПРАВЛЕНО (Баг 5): Принудительное переключение на вкладку 'calc', если в ссылке есть параметры
+  /* ---------- параметры из ссылки: ?p=54&w=2.27&b=100&fee=5&mode=bank&cur=usd ---------- */
   function fromUrl() {
     var q = new URLSearchParams(location.search);
     var startParam = '';
     try { startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || ''; } catch (e) {}
     if (!q.has('p') && startParam) { q = new URLSearchParams(startParam.replace(/_/g, '&').replace(/-/g, '=')); }
-
-    var hasCalcParam = false;
 
     if (q.has('p')) {
       var p = num(q.get('p'));
@@ -1140,17 +1115,15 @@
         if (p <= 1) p = p * 100;
         state.pType = 'cents';
         el.pIn.value = String(Math.round(p * 100) / 100);
-        hasCalcParam = true;
+        view = 'calc';
       }
     }
-    if (q.has('w')) { el.wIn.value = q.get('w'); hasCalcParam = true; }
-    if (q.has('b')) { el.amt.value = q.get('b'); state.mode = 'bank'; hasCalcParam = true; }
-    if (q.has('fee')) { el.fee.value = q.get('fee'); el.feeOn.checked = num(q.get('fee')) > 0; hasCalcParam = true; }
-    if (q.has('rate')) { el.rate.value = q.get('rate'); hasCalcParam = true; }
-    if (q.get('cur') === 'usd' || q.get('cur') === 'rub') { state.bCur = q.get('cur'); hasCalcParam = true; }
-    if (q.get('mode') === 'a' || q.get('mode') === 'b') { state.mode = q.get('mode'); hasCalcParam = true; }
-    
-    if (hasCalcParam) view = 'calc';
+    if (q.has('w')) el.wIn.value = q.get('w');
+    if (q.has('b')) { el.amt.value = q.get('b'); state.mode = 'bank'; }
+    if (q.has('fee')) { el.fee.value = q.get('fee'); el.feeOn.checked = num(q.get('fee')) > 0; }
+    if (q.has('rate')) el.rate.value = q.get('rate');
+    if (q.get('cur') === 'usd' || q.get('cur') === 'rub') state.bCur = q.get('cur');
+    if (q.get('mode') === 'a' || q.get('mode') === 'b') state.mode = q.get('mode');
   }
 
   /* =====================================================

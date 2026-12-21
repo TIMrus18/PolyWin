@@ -248,6 +248,8 @@
   .cpPair div{display:flex;flex-direction:column;justify-content:space-between;overflow-wrap:anywhere}
   .cpPair strong{font-size:19px;color:var(--text);margin-top:3px;letter-spacing:-.45px}
   #cpPay{color:var(--good)}
+  #cpPay.lost,#cpBox #cpLoss{color:var(--bad)}
+  #cpLoss{font-size:13px;margin:9px 0}
   #cpBox details{margin:4px 0 -4px}#cpBox summary{font-size:13px;color:var(--tagink)}
   #cpBox table{border-collapse:collapse;width:100%;font-size:12px}
   #cpBox td,#cpBox th{text-align:right;padding:5px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
@@ -440,7 +442,7 @@
 </div>
 <dialog id="cpBox" aria-labelledby="cpTitle">
   <div class="between"><h2 id="cpTitle">CSGOPositive</h2><button class="bare" id="cpClose">Отмена</button></div>
-  <label for="cpText">Скопируй строки одной команды на один исход вместе с суммой, кэфом и выплатой.</label>
+  <label for="cpText">Скопируй строки одной команды на один исход вместе со статусом. Для проигранных ставок выплата не нужна.</label>
   <textarea id="cpText" rows="3" spellcheck="false" autocomplete="off" placeholder="Вставь сюда таблицу с сайта" autofocus></textarea>
   <div id="cpError" role="alert" hidden></div>
   <div id="cpPreview" hidden>
@@ -449,8 +451,9 @@
       <div class="between"><span id="cpCount"></span><span id="cpAvg"></span></div>
       <div class="cpPair">
         <div>Поставлено<strong id="cpAmount"></strong></div>
-        <div>Выплата при победе<strong id="cpPay"></strong></div>
+        <div><span id="cpPayLabel">Выплата при победе</span><strong id="cpPay"></strong></div>
       </div>
+      <p id="cpLoss" hidden>Ставки проиграны. В истории отметь победу соперника после сохранения расчёта.</p>
       <details id="cpDetails"><summary>Проверить строки</summary><table>
         <thead><tr><th>№</th><th>Сумма</th><th>Кэф</th><th>Выплата</th></tr></thead>
         <tbody id="cpRows"></tbody>
@@ -768,13 +771,16 @@
       .replace(/[\u200b-\u200f\ufeff]/g,'').replace(/\*+/g,'')
       .replace(/^[ |:\t-]{5,}$/gm,' ').replace(/[|\t\r\n]/g,' ').replace(/\s+/g,' ').trim();
     const market=/\s*[-–—]\s*Победа\s+(?:на\s+карте\s*[#№]?\s*(\d+)|в\s+(?:серии|матче)(?:\s*B[OО]\s*\d+)?)\s+/gi;
-    const amounts=/^(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:\$|USD)\s*[хx×]?\s*(\d{1,5}(?:[.,]\d{1,6})?)\s+(\d{1,10}(?:[.,]\d{1,2})?)\s*(?:\$|USD)(?=\s|$)/i;
-    const status=/^\s*(?:Ожидается|В ожидании|Рассчитывается|Выигрыш|Проигрыш|Возврат|Отменена|Выиграла|Проиграла|Рассчитана|Pending)(?:\s+|$)/i;
+    const amounts=/^(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:\$|USD)\s*[хx×]?\s*(\d{1,5}(?:[.,]\d{1,6})?)(?=\s|$)/i;
+    const paid=/^\s+(\d{1,10}(?:[.,]\d{1,2})?)\s*(?:\$|USD)(?=\s|$)/i;
+    const lostStatus=/^\s+(?:(?:[-–—]|0(?:[.,]0{1,2})?\s*(?:\$|USD)?)\s+)?(?:Проиграна|Проигрыш|Проиграла|Lost)(?=\s|$)/i;
+    const status=/^\s*(?:Ожидается|В ожидании|Рассчитывается|Выигрыш|Возврат|Отменена|Выиграла|Выиграна|Рассчитана|Pending|Won)(?:\s+|$)/i;
+    let lost;
     const rows=[];
     let cursor=0,m,team,key,day,stake=0,pay=0,weighted=0;
     while((m=market.exec(s))){
       if(rows.length>=60)throw Error('В расчёте может быть не более 60 ставок.');
-      let head=s.slice(cursor,m.index).replace(status,'').trim();
+      let head=s.slice(cursor,m.index).trim();
       const when=head.match(/^(?:(\d{1,2}\s+[а-яё]+(?:\s+\d{4})?|\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?)\s*,?\s*)?\d{1,2}:\d{2}(?::\d{2})?\s*/i);
       if(when)head=head.slice(when[0].length);
       const name=head.replace(/^LIVE\s+/i,'').trim();
@@ -782,23 +788,34 @@
       const date=when&&when[1]||'';
       const a=s.slice(market.lastIndex).match(amounts);
       if(!a||!name||name.length>40||/[<>$₽€]|\d:\d|Победа\s/i.test(name)||/^LIVE$/i.test(name))
-        throw Error('Проверь строку №'+(rows.length+1)+'. Нужны команда, тип ставки, сумма в $, кэф и выплата в $.');
+        throw Error('Проверь строку №'+(rows.length+1)+'. Нужны команда, тип ставки, сумма в $ и кэф.');
       if(!markets[type])throw Error('Можно добавить только матч или карты 1, 2 и 3.');
       if(rows.length&&(type!==key||team.toLowerCase()!==name.toLowerCase()||date!==day))
         throw Error('Выдели ставки одной команды на один матч или карту за одну дату.');
-      const cost=Math.round(num(a[1])*100), odds=num(a[2]), payout=Math.round(num(a[3])*100);
-      if(!(cost>0&&odds>1&&payout>0)||Math.abs(cost*odds-payout)>.500001)
+      const tail=s.slice(market.lastIndex+a[0].length);
+      const loss=tail.match(lostStatus), receipt=tail.match(paid);
+      if(!loss&&!receipt)
+        throw Error('Строка №'+(rows.length+1)+'. Скопируй выплату в $ или статус «Проиграна».');
+      const afterPay=receipt?tail.slice(receipt[0].length):'';
+      if(!loss&&lostStatus.test(afterPay))
+        throw Error('Строка №'+(rows.length+1)+'. У проигранной ставки указана ненулевая выплата.');
+      if(rows.length && lost!==!!loss)
+        throw Error('Скопируй проигранные ставки отдельно от остальных.');
+      lost=!!loss;
+      const cost=Math.round(num(a[1])*100), odds=num(a[2]), payout=lost?0:Math.round(num(receipt[1])*100);
+      if(!(cost>0&&odds>1)||(!lost&&(!(payout>0)||Math.abs(cost*odds-payout)>.500001)))
         throw Error('Проверь сумму, кэф и выплату в строке №'+(rows.length+1)+'. Они не сходятся.');
       team=name;key=type;day=date;
       stake+=cost;pay+=payout;weighted+=cost*odds;
-      rows.push({amt:String(cost/100),odds:a[2].replace(',','.'),cpCents:payout});
-      market.lastIndex+=a[0].length;
+      rows.push({amt:String(cost/100),odds:a[2].replace(',','.'),cpCents:lost?undefined:payout,cpLost:lost||undefined});
+      const label=afterPay.match(status);
+      market.lastIndex+=a[0].length+(loss?loss[0].length:receipt[0].length+(label?label[0].length:0));
       cursor=market.lastIndex;
     }
     if(!rows.length)throw Error('Не вижу ставок. Выдели на сайте полные строки без заголовков.');
-    if(s.slice(cursor).replace(status,'').trim() || (s.match(/Победа\s/gi)||[]).length!==rows.length)
+    if(s.slice(cursor).trim() || (s.match(/Победа\s/gi)||[]).length!==rows.length)
       throw Error('Не все строки распознаны. Проверь выделение от первой до последней ставки.');
-    return {team,key,rows,stake,pay,avg:weighted/stake};
+    return {team,key,rows,stake,pay,lost,avg:weighted/stake};
   }
   (function(){
     const box=$('cpBox'), area=$('cpText'), side=$('cpSide'), mode=$('cpMode'), apply=$('cpApply');
@@ -831,11 +848,14 @@
       $('cpCount').textContent='Ставок '+batch.rows.length;
       $('cpAvg').textContent='Средний кэф '+fmt(batch.avg,4);
       $('cpAmount').textContent=usd(batch.stake/100);
+      $('cpPayLabel').textContent=batch.lost?'Выплата по факту':'Выплата при победе';
+      $('cpPay').classList.toggle('lost',batch.lost);
+      $('cpLoss').hidden=!batch.lost;
       $('cpPay').textContent=usd(batch.pay/100);
       $('cpRows').replaceChildren();
       batch.rows.forEach((b,i)=>{
         const tr=$('cpRows').insertRow();
-        [i+1,usd(+b.amt),b.odds,usd(b.cpCents/100)].forEach(v=>tr.insertCell().textContent=v);
+        [i+1,usd(+b.amt),b.odds,usd(b.cpLost?0:b.cpCents/100)].forEach(v=>tr.insertCell().textContent=v);
       });
       ['a','b'].forEach((v,i)=>{side.options[i].textContent=(i?'Б':'А')+' · '+(teamField(v).value.trim()||'Без названия');});
       const hasBK=s=>bets.some(b=>b.side===s&&!b.poly&&occupied(b));
@@ -906,6 +926,7 @@
     return { id: 'r' + (++seq), side: b.side === 'b' ? 'b' : 'a',
       odds: b.odds == null ? '' : String(b.odds), amt: b.amt == null ? '' : String(b.amt),
       cur: b.cur === 'usd' ? 'usd' : 'rub', poly: !!b.poly, pt: !!b.pt,
+      cpLost: b.cpLost===true&&!b.poly&&b.cur==='usd'?true:undefined,
       cpCents: Number.isSafeInteger(b.cpCents)&&b.cpCents>0 ? b.cpCents : undefined };
   }
   function betById(id) {
@@ -985,9 +1006,10 @@
           var cost = u + fee;
           // При импорте суммируем показанные на сайте выплаты с округлением по каждой ставке.
           var useCp = !b.poly && b.cur==='usd' && b.cpCents && Math.abs(u*o*100-b.cpCents)<=0.500001;
+          // Статус описывает фактическую выплату БК. Для двух сценариев нужны исходные кэфы.
           var pay = useCp ? b.cpCents/100 : u*o;
           info = { ok: true, usd: cost, pay: pay,
-                   text: (useCp ? 'CSGOPositive · ' : 'выплата ') + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') +
+                   text: b.cpLost ? 'Проиграна · '+usd(0) : (useCp ? 'CSGOPositive · ' : 'выплата ') + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') +
                          (fee > 0 ? ' · комиссия ' + usd(fee) : '') };
           c.T += cost;
           if (b.side === 'a') { c.PA += pay; c.SA += cost; c.nA++; }
@@ -1089,7 +1111,7 @@
     if (e.target.classList.contains('f-odds')) b.odds = e.target.value;
     else if (e.target.classList.contains('f-amt')) b.amt = e.target.value;
     else return;
-    delete b.cpCents;
+    delete b.cpCents;delete b.cpLost;
     onBetsChange();
   });
   listEl.addEventListener('change', function (e) {
@@ -1098,7 +1120,7 @@
     var b = betById(row.getAttribute('data-id'));
     if (!b) return;
     var t = e.target;
-    if (t.matches('.f-cur,.f-poly,.f-side')) delete b.cpCents;
+    if (t.matches('.f-cur,.f-poly,.f-side')) { delete b.cpCents;delete b.cpLost; }
     if (t.classList.contains('f-side')) {
       b.side = t.value === 'b' ? 'b' : 'a';
     } else if (t.classList.contains('f-cur')) {
@@ -1420,7 +1442,7 @@
     var idx = editId!==null ? findRec(editId) : -1;
     var data = {
       title: currentTitle(), betMarket: betMarket,
-      bets: bets.map(function (b) { return { side: b.side, odds: b.odds, amt: b.amt, cur: b.cur, poly: b.poly, pt: b.pt, cpCents:b.cpCents }; }),
+      bets: bets.map(function (b) { return { side: b.side, odds: b.odds, amt: b.amt, cur: b.cur, poly: b.poly, pt: b.pt, cpCents:b.cpCents, cpLost:b.cpLost }; }),
       rate: bf.rate.value, fee: bf.fee.value, names: { a: bf.nameA.value.trim(), b: bf.nameB.value.trim() },
       p1: lastBets.p1, p2: lastBets.p2, total: lastBets.total, kind: lastBets.kind, kindText: lastBets.kindText,
       sa: lastBets.sa, sb: lastBets.sb, na: lastBets.na, nb: lastBets.nb

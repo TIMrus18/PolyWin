@@ -247,6 +247,8 @@
   .cpPair{display:grid;grid-template-columns:1fr 1fr;gap:8px;border-block:1px solid var(--line);padding:10px 0;font-size:12px}
   .cpPair div{display:flex;flex-direction:column;justify-content:space-between;overflow-wrap:anywhere}
   .cpPair strong{font-size:19px;color:var(--text);margin-top:3px;letter-spacing:-.45px}
+  .cpPair small{font-size:13px;font-weight:550;margin-top:2px}
+  #cpRows td{white-space:pre-line}
   #cpPay{color:var(--good)}
   #cpPay.lost,#cpBox #cpLoss{color:var(--bad)}
   #cpLoss{font-size:13px;margin:9px 0}
@@ -442,7 +444,7 @@
 </div>
 <dialog id="cpBox" aria-labelledby="cpTitle">
   <div class="between"><h2 id="cpTitle">CSGOPositive</h2><button class="bare" id="cpClose">Отмена</button></div>
-  <label for="cpText">Скопируй строки одной команды на один исход вместе со статусом. Для проигранных ставок выплата не нужна.</label>
+  <label for="cpText">Скопируй строки одной команды на один исход вместе со статусом. Для ставок в ₽ захвати также суммы в $. Для проигранных выплата не нужна.</label>
   <textarea id="cpText" rows="3" spellcheck="false" autocomplete="off" placeholder="Вставь сюда таблицу с сайта" autofocus></textarea>
   <div id="cpError" role="alert" hidden></div>
   <div id="cpPreview" hidden>
@@ -450,8 +452,8 @@
       <div class="between"><b id="cpTeam"></b><span id="cpMarket" class="marketTag"></span></div>
       <div class="between"><span id="cpCount"></span><span id="cpAvg"></span></div>
       <div class="cpPair">
-        <div>Поставлено<strong id="cpAmount"></strong></div>
-        <div><span id="cpPayLabel">Выплата при победе</span><strong id="cpPay"></strong></div>
+        <div>Поставлено<strong id="cpAmount"></strong><small id="cpUsdStake" hidden></small></div>
+        <div><span id="cpPayLabel">Выплата при победе</span><strong id="cpPay"></strong><small id="cpUsdPay" hidden></small></div>
       </div>
       <p id="cpLoss" hidden>Ставки проиграны. В истории отметь победу соперника после сохранения расчёта.</p>
       <details id="cpDetails"><summary>Проверить строки</summary><table>
@@ -762,6 +764,18 @@
   bindSeg('marketPick',function(key){pickMarket(key);saveBets();});
 
   // Импортируем только текст. Разметку из буфера не вставляем в документ.
+  // Две строки в одной ячейке обозначают одну и ту же сумму.
+  function cpRubText(kopecks){
+    return fmt(kopecks/100,kopecks%100?2:0)+' ₽';
+  }
+  function cpRubValid(q,odds,lost){
+    if(!q||![q.rub,q.usd,q.winRub,q.winUsd].every(Number.isSafeInteger)||
+       q.rub<=0||q.usd<=0||!Number.isFinite(odds)||odds<=1)return false;
+    if(lost)return q.winRub===0 && q.winUsd===0;
+    // Сайт округляет рублёвую выплату до рубля, оба эквивалента — до цента.
+    return q.winRub>0 && q.winUsd>0 && Math.abs(q.rub*odds-q.winRub)<=50.00001 &&
+      Math.abs(q.usd*q.winRub-q.winUsd*q.rub)<=(q.rub+q.winRub)*0.500001;
+  }
   function cpParse(raw) {
     if(raw.length>80000) throw Error('Скопируй не больше 60 ставок за раз.');
     let s=raw.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi,(_,code)=>{
@@ -771,11 +785,16 @@
       .replace(/[\u200b-\u200f\ufeff]/g,'').replace(/\*+/g,'')
       .replace(/^[ |:\t-]{5,}$/gm,' ').replace(/[|\t\r\n]/g,' ').replace(/\s+/g,' ').trim();
     const market=/\s*[-–—]\s*Победа\s+(?:на\s+карте\s*[#№]?\s*(\d+)|в\s+(?:серии|матче)(?:\s*(?:\(\s*[BВ][OО]\s*\d+\s*\)|[BВ][OО]\s*\d+))?)\s+/gi;
+    // Проверяем всю тройку «рубли, доллары, кэф» до чтения обычного формата 12.5$.
+    const rubCell='(\\d{1,3}(?: \\d{3}){1,2}|\\d{1,10})([.,]\\d{1,2})?\\s*(?:₽|руб\\.?|RUB)?\\s*\\$\\s*(\\d{1,9}(?:[.,]\\d{1,2})?)';
+    const rubStake=new RegExp('^'+rubCell+'\\s+[хx×]?\\s*(\\d{1,5}(?:[.,]\\d{1,6})?)(?=\\s|$)(?!\\s*(?:\\$|USD))','i');
+    const rubPaid=new RegExp('^\\s+'+rubCell+'(?=\\s|$)','i');
     const amounts=/^(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:\$|USD)\s*[хx×]?\s*(\d{1,5}(?:[.,]\d{1,6})?)(?=\s|$)/i;
     const paid=/^\s+(\d{1,10}(?:[.,]\d{1,2})?)\s*(?:\$|USD)(?=\s|$)/i;
     const lostStatus=/^\s+(?:(?:[-–—]|0(?:[.,]0{1,2})?\s*(?:\$|USD)?)\s+)?(?:Проиграна|Проигрыш|Проиграла|Lost)(?=\s|$)/i;
     const status=/^\s*(?:Ожидается|В ожидании|Рассчитывается|Выигрыш|Возврат|Отменена|Выиграла|Выиграна|Рассчитана|Pending|Won)(?:\s+|$)/i;
-    let lost;
+    let lost,isRub;
+    let rubStakeTotal=0,rubPayTotal=0;
     const rows=[];
     let cursor=0,m,team,key,day,stake=0,pay=0,weighted=0;
     while((m=market.exec(s))){
@@ -786,14 +805,22 @@
       const name=head.replace(/^LIVE\s+/i,'').trim();
       const type=m[1]?'map'+m[1]:'match';
       const date=when&&when[1]||'';
-      const a=s.slice(market.lastIndex).match(amounts);
+      const fields=s.slice(market.lastIndex);
+      const dual=fields.match(rubStake);
+      const a=dual?[dual[0],dual[3],dual[4]]:fields.match(amounts);
+      if(rows.length && isRub!==!!dual)
+        throw Error('Вставь рублёвые и долларовые ставки отдельно. Проверь обе суммы в каждой ячейке.');
+      isRub=!!dual;
       if(!a||!name||name.length>40||/[<>$₽€]|\d:\d|Победа\s/i.test(name)||/^LIVE$/i.test(name))
-        throw Error('Проверь строку №'+(rows.length+1)+'. Нужны команда, тип ставки, сумма в $ и кэф.');
+        throw Error('Проверь строку №'+(rows.length+1)+'. Нужны команда, тип ставки, сумма с эквивалентом в $ и кэф.');
       if(!markets[type])throw Error('Можно добавить только матч или карты 1, 2 и 3.');
       if(rows.length&&(type!==key||team.toLowerCase()!==name.toLowerCase()||date!==day))
         throw Error('Выдели ставки одной команды на один матч или карту за одну дату.');
       const tail=s.slice(market.lastIndex+a[0].length);
-      const loss=tail.match(lostStatus), receipt=tail.match(paid);
+      const rubWin=isRub?tail.match(rubPaid):null;
+      const zeroPair=rubWin&&num(rubWin[1]+(rubWin[2]||''))===0&&num(rubWin[3])===0;
+      const loss=tail.match(lostStatus)||(zeroPair&&tail.slice(rubWin[0].length).match(lostStatus));
+      const receipt=isRub?(rubWin?[rubWin[0],rubWin[3]]:null):tail.match(paid);
       if(!loss&&!receipt)
         throw Error('Строка №'+(rows.length+1)+'. Скопируй выплату в $ или статус «Проиграна».');
       const afterPay=receipt?tail.slice(receipt[0].length):'';
@@ -803,19 +830,24 @@
         throw Error('Скопируй проигранные ставки отдельно от остальных.');
       lost=!!loss;
       const cost=Math.round(num(a[1])*100), odds=num(a[2]), payout=lost?0:Math.round(num(receipt[1])*100);
-      if(!(cost>0&&odds>1)||(!lost&&(!(payout>0)||Math.abs(cost*odds-payout)>.500001)))
+      const rubValue=cell=>Math.round(num(cell[1]+(cell[2]||''))*100);
+      const q=isRub?{rub:rubValue(dual),usd:cost,winRub:lost?0:rubValue(rubWin),winUsd:payout}:undefined;
+      if(isRub ? !cpRubValid(q,odds,lost) :
+          (!(cost>0&&odds>1)||(!lost&&(!(payout>0)||Math.abs(cost*odds-payout)>.500001))))
         throw Error('Проверь сумму, кэф и выплату в строке №'+(rows.length+1)+'. Они не сходятся.');
       team=name;key=type;day=date;
-      stake+=cost;pay+=payout;weighted+=cost*odds;
-      rows.push({amt:String(cost/100),odds:a[2].replace(',','.'),cpCents:lost?undefined:payout,cpLost:lost||undefined});
+      stake+=cost;pay+=payout;weighted+=(isRub?q.rub:cost)*odds;
+      if(isRub){rubStakeTotal+=q.rub;rubPayTotal+=q.winRub;}
+      rows.push({amt:String((isRub?q.rub:cost)/100),odds:a[2].replace(',','.'),
+                 cpRub:q,cpCents:lost||isRub?undefined:payout,cpLost:lost||undefined});
       const label=afterPay.match(status);
-      market.lastIndex+=a[0].length+(loss?loss[0].length:receipt[0].length+(label?label[0].length:0));
+      market.lastIndex+=a[0].length+(loss?loss[0].length+(zeroPair?rubWin[0].length:0):receipt[0].length+(label?label[0].length:0));
       cursor=market.lastIndex;
     }
     if(!rows.length)throw Error('Не вижу ставок. Выдели на сайте полные строки без заголовков.');
     if(s.slice(cursor).trim() || (s.match(/Победа\s/gi)||[]).length!==rows.length)
       throw Error('Не все строки распознаны. Проверь выделение от первой до последней ставки.');
-    return {team,key,rows,stake,pay,lost,avg:weighted/stake};
+    return {team,key,rows,stake,pay,lost,isRub,rubStakeTotal,rubPayTotal,avg:weighted/(isRub?rubStakeTotal:stake)};
   }
   (function(){
     const box=$('cpBox'), area=$('cpText'), side=$('cpSide'), mode=$('cpMode'), apply=$('cpApply');
@@ -847,15 +879,21 @@
       $('cpMarket').textContent=marketName(batch.key);
       $('cpCount').textContent='Ставок '+batch.rows.length;
       $('cpAvg').textContent='Средний кэф '+fmt(batch.avg,4);
-      $('cpAmount').textContent=usd(batch.stake/100);
+      $('cpAmount').textContent=batch.isRub?cpRubText(batch.rubStakeTotal):usd(batch.stake/100);
+      $('cpUsdStake').hidden=$('cpUsdPay').hidden=!batch.isRub;
+      $('cpUsdStake').textContent=batch.isRub?usd(batch.stake/100):'';
+      $('cpUsdPay').textContent=batch.isRub?usd(batch.pay/100):'';
       $('cpPayLabel').textContent=batch.lost?'Выплата по факту':'Выплата при победе';
       $('cpPay').classList.toggle('lost',batch.lost);
       $('cpLoss').hidden=!batch.lost;
-      $('cpPay').textContent=usd(batch.pay/100);
+      $('cpPay').textContent=batch.isRub?cpRubText(batch.rubPayTotal):usd(batch.pay/100);
       $('cpRows').replaceChildren();
       batch.rows.forEach((b,i)=>{
         const tr=$('cpRows').insertRow();
-        [i+1,usd(+b.amt),b.odds,usd(b.cpLost?0:b.cpCents/100)].forEach(v=>tr.insertCell().textContent=v);
+        const q=b.cpRub;
+        const stake=q?cpRubText(q.rub)+'\n'+usd(q.usd/100):usd(+b.amt);
+        const win=q?cpRubText(q.winRub)+'\n'+usd(q.winUsd/100):usd(b.cpLost?0:b.cpCents/100);
+        [i+1,stake,b.odds,win].forEach(v=>tr.insertCell().textContent=v);
       });
       ['a','b'].forEach((v,i)=>{side.options[i].textContent=(i?'Б':'А')+' · '+(teamField(v).value.trim()||'Без названия');});
       const hasBK=s=>bets.some(b=>b.side===s&&!b.poly&&occupied(b));
@@ -884,11 +922,11 @@
       else if(full>60)error='Получится '+full+' ставок. Максимум в расчёте — 60.';
       const note=$('cpNote');
       note.classList.toggle('attention',!!error);
-      note.textContent=error||((replace?'Заменим '+count+' ставок БК. ':'')+
+      note.textContent=error||((batch.isRub?'Для расчёта в $ берём суммы с сайта. ':'')+(replace?'Заменим '+count+' ставок БК. ':'')+
         (count&&!replace?'Проверь, что строки не дублируются. ':'')+
         'В расчёте будет ставок '+full+'. История изменится после сохранения.');
       apply.disabled=!!error;
-      apply.textContent=(replace?'Заменить':'Добавить')+' · '+usd(batch.stake/100);
+      apply.textContent=(replace?'Заменить':'Добавить')+' · '+$('cpAmount').textContent;
       if(!error)return {keep,s,other};
     }
     area.oninput=preview;
@@ -901,11 +939,11 @@
       if(!keep.some(b=>b.side===other)&&keep.length+batch.rows.length<60){
         keep.unshift(bets.find(b=>b.side===other&&!occupied(b)&&b.poly)||newBet(other,'usd'));
       }
-      bets=keep.concat(batch.rows.map(row=>cleanBet({...row,side:s,cur:'usd',poly:false,pt:true})));
+      bets=keep.concat(batch.rows.map(row=>cleanBet({...row,side:s,cur:batch.isRub?'rub':'usd',poly:false,pt:true})));
       teamField(s).value=batch.team;
       pickMarket(batch.key);
       renderRows();onBetsChange();refreshSaveBtn();
-      notice('Добавлено ставок '+batch.rows.length+' · '+usd(batch.stake/100));
+      notice('Добавлено ставок '+batch.rows.length+' · '+$('cpAmount').textContent);
       box.close();
       $('cpOpen').scrollIntoView({block:'center'});
     };
@@ -926,7 +964,9 @@
     return { id: 'r' + (++seq), side: b.side === 'b' ? 'b' : 'a',
       odds: b.odds == null ? '' : String(b.odds), amt: b.amt == null ? '' : String(b.amt),
       cur: b.cur === 'usd' ? 'usd' : 'rub', poly: !!b.poly, pt: !!b.pt,
-      cpLost: b.cpLost===true&&!b.poly&&b.cur==='usd'?true:undefined,
+      cpRub: b.cur==='rub'&&!b.poly&&cpRubValid(b.cpRub,num(b.odds),b.cpLost===true)&&
+             b.cpRub.rub===Math.round(num(b.amt)*100)?b.cpRub:undefined,
+      cpLost: b.cpLost===true&&!b.poly&&(b.cur==='usd'||b.cpRub)?true:undefined,
       cpCents: Number.isSafeInteger(b.cpCents)&&b.cpCents>0 ? b.cpCents : undefined };
   }
   function betById(id) {
@@ -994,23 +1034,30 @@
     var f = num(bf.fee.value), fr = (f >= 0 && f < 50) ? f / 100 : 0;
     var c = { rate: rate, hasRate: hasRate, rows: [], needRate: false, skipped: 0,
               T: 0, PA: 0, PB: 0, SA: 0, SB: 0, nA: 0, nB: 0 };
+    c.rubTotal=0;c.rubA=0;c.rubB=0;c.allDual=true;
     bets.forEach(function (b) {
       var o = num(b.odds), a = num(b.amt), info = { ok: false, text: '' };
       if (o > 1 && a > 0) {
-        if (b.cur === 'rub' && !hasRate) {
+        var q = b.cpRub;
+        if (b.cur === 'rub' && !q && !hasRate) {
           c.needRate = true; c.skipped++; info.text = 'нужен курс';
         } else {
-          var u = b.cur === 'rub' ? a / rate : a;
+          var u = q ? q.usd/100 : b.cur === 'rub' ? a / rate : a;
           // Poly: u — сумма ордера («Стоимость»), комиссия платится сверху: u·ставка·(1−p), p = 1/кэф
           var fee = b.poly ? u * fr * (1 - 1 / o) : 0;
           var cost = u + fee;
           // При импорте суммируем показанные на сайте выплаты с округлением по каждой ставке.
           var useCp = !b.poly && b.cur==='usd' && b.cpCents && Math.abs(u*o*100-b.cpCents)<=0.500001;
           // Статус описывает фактическую выплату БК. Для двух сценариев нужны исходные кэфы.
-          var pay = useCp ? b.cpCents/100 : u*o;
+          var pay = q && !b.cpLost ? q.winUsd/100 : useCp ? b.cpCents/100 : u*o;
+          var payRub = q ? (b.cpLost ? a*o : q.winRub/100) : pay*rate;
+          c.rubTotal+=q?a:cost*rate;
+          if(b.side==='a')c.rubA+=payRub;else c.rubB+=payRub;
+          if(!q)c.allDual=false;
           info = { ok: true, usd: cost, pay: pay,
                    text: b.cpLost ? 'Проиграна · '+usd(0) : (useCp ? 'CSGOPositive · ' : 'выплата ') + usd(pay) + (hasRate ? ' (' + rub(pay * rate) + ')' : '') +
                          (fee > 0 ? ' · комиссия ' + usd(fee) : '') };
+          if(q)info.text=usd(u)+' → '+(b.cpLost?'Проиграна · 0 ₽':cpRubText(q.winRub)+' ('+usd(pay)+')');
           c.T += cost;
           if (b.side === 'a') { c.PA += pay; c.SA += cost; c.nA++; }
           else { c.PB += pay; c.SB += cost; c.nB++; }
@@ -1065,10 +1112,11 @@
     var o1 = $('bO1'), o2 = $('bO2');
     o1.textContent = sgn(p1); o1.className = 'stake ' + cls(p1);
     o2.textContent = sgn(p2); o2.className = 'stake ' + cls(p2);
-    $('bO1r').textContent = (hasRate ? sgnRub(p1 * rate) + ' · ' : '') + 'вложено ' + usd(c.SA) + ', ставок: ' + c.nA;
-    $('bO2r').textContent = (hasRate ? sgnRub(p2 * rate) + ' · ' : '') + 'вложено ' + usd(c.SB) + ', ставок: ' + c.nB;
+    var showRub=hasRate||c.allDual;
+    $('bO1r').textContent = (showRub ? sgnRub(c.rubA-c.rubTotal) + ' · ' : '') + 'вложено ' + usd(c.SA) + ', ставок: ' + c.nA;
+    $('bO2r').textContent = (showRub ? sgnRub(c.rubB-c.rubTotal) + ' · ' : '') + 'вложено ' + usd(c.SB) + ', ставок: ' + c.nB;
 
-    $('bTotal').textContent = usd(c.T) + (hasRate ? ' (' + rub(c.T * rate) + ')' : '');
+    $('bTotal').textContent = usd(c.T) + (showRub ? ' (' + rub(c.rubTotal) + ')' : '');
     $('bBest').textContent = sgn(mx);
 
     // выравнивание: докупаем на сторону с меньшим профитом
@@ -1111,7 +1159,7 @@
     if (e.target.classList.contains('f-odds')) b.odds = e.target.value;
     else if (e.target.classList.contains('f-amt')) b.amt = e.target.value;
     else return;
-    delete b.cpCents;delete b.cpLost;
+    delete b.cpCents;delete b.cpLost;delete b.cpRub;
     onBetsChange();
   });
   listEl.addEventListener('change', function (e) {
@@ -1120,7 +1168,7 @@
     var b = betById(row.getAttribute('data-id'));
     if (!b) return;
     var t = e.target;
-    if (t.matches('.f-cur,.f-poly,.f-side')) { delete b.cpCents;delete b.cpLost; }
+    if (t.matches('.f-cur,.f-poly')) { delete b.cpCents;delete b.cpLost;delete b.cpRub; }
     if (t.classList.contains('f-side')) {
       b.side = t.value === 'b' ? 'b' : 'a';
     } else if (t.classList.contains('f-cur')) {
@@ -1442,7 +1490,7 @@
     var idx = editId!==null ? findRec(editId) : -1;
     var data = {
       title: currentTitle(), betMarket: betMarket,
-      bets: bets.map(function (b) { return { side: b.side, odds: b.odds, amt: b.amt, cur: b.cur, poly: b.poly, pt: b.pt, cpCents:b.cpCents, cpLost:b.cpLost }; }),
+      bets: bets.map(function (b) { return { side: b.side, odds: b.odds, amt: b.amt, cur: b.cur, poly: b.poly, pt: b.pt, cpCents:b.cpCents, cpLost:b.cpLost, cpRub:b.cpRub }; }),
       rate: bf.rate.value, fee: bf.fee.value, names: { a: bf.nameA.value.trim(), b: bf.nameB.value.trim() },
       p1: lastBets.p1, p2: lastBets.p2, total: lastBets.total, kind: lastBets.kind, kindText: lastBets.kindText,
       sa: lastBets.sa, sb: lastBets.sb, na: lastBets.na, nb: lastBets.nb
